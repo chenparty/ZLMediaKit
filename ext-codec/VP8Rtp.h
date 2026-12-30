@@ -44,6 +44,7 @@ private:
     bool _gop_dropped = false;
     bool _frame_drop = true;
     uint16_t _last_seq = 0;
+    uint32_t _fu_rtp_stamp = 0;
     VP8Frame::Ptr _frame;
     DtsGenerator _dts_generator;
 };
@@ -56,9 +57,6 @@ public:
     using Ptr = std::shared_ptr<VP8RtpEncoder>;
 
     bool inputFrame(const Frame::Ptr &frame) override;
-
-private:
-    uint16_t _pic_id = 0;
 };
 
 }//namespace mediakit

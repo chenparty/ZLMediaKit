@@ -5,9 +5,13 @@ on: [push, pull_request]
 jobs:
   build:
     runs-on: windows-2022
+    permissions:
+      contents: read
+      # the last step posts the download link as an issue comment
+      issues: write
 
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v1.2.0
 
       - name: 下载submodule源码
         run: mv -Force .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
@@ -29,6 +33,13 @@ jobs:
           cmakeAppendedArgs: ''
           cmakeBuildType: 'Release'
 
+      - name: 执行门禁用例
+        working-directory: '${{github.workspace}}/build'
+        # 门禁用例见 tests/CMakeLists.txt 的 GATING_TESTS。多配置生成器需以 -C 指定配置
+        # Gating cases are listed in GATING_TESTS in tests/CMakeLists.txt.
+        # Multi-config generators require the configuration to be given with -C
+        run: ctest -C Release --output-on-failure
+
       - name: 设置环境变量
         run: |
           $dateString = Get-Date -Format "yyyy-MM-dd"
@@ -40,7 +51,7 @@ jobs:
 
       - name: 打包二进制
         id: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: ${{ github.workflow }}_${{ env.BRANCH }}_${{ env.DATE }}
           path: release/*
@@ -48,8 +59,8 @@ jobs:
           retention-days: 90
 
       - name: issue评论
-        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/feature/test'
-        uses: actions/github-script@v7
+        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/feature/test' && vars.VERSION_ISSUE_NO != ''
+        uses: actions/github-script@v7.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |

@@ -21,6 +21,7 @@
 #include "RtspSplitter.h"
 #include "RtpReceiver.h"
 #include "Rtcp/RtcpContext.h"
+#include "Common/Parser.h"
 
 namespace mediakit {
 
@@ -36,6 +37,7 @@ public:
     void play(const std::string &strUrl) override;
     void pause(bool pause) override;
     void speed(float speed) override;
+    void seekTo(uint32_t pos) override;  // 新增
     void teardown() override;
     float getPacketLossRate(TrackType type) const override;
 
@@ -131,6 +133,9 @@ private:
     using send_method_handler = void (RtspPlayer::*)(void);
     bool handleResponse(const std::string &cmd, const Parser &parser, send_method_handler handler);
 
+    // 重定向后的连接禁用鉴权，避免把源站凭据带到跳转目标
+    void play(const std::string &strUrl, bool from_redirect);
+
     void sendOptions();
     void sendSetup(unsigned int track_idx);
     void sendPause(int type , uint32_t ms);
@@ -157,11 +162,14 @@ private:
     uint32_t _beat_interval_ms = 0;
 
     std::string _play_url;
+    // 当前连接的 origin，用于区分同源/跨源重定向
+    RtspUrl _origin_url;
     // rtsp开始倍速  [AUTO-TRANSLATED:9ab84508]
     // Rtsp start speed
     float _speed = 0.0f;
     std::vector<SdpTrack::Ptr> _sdp_track;
     std::function<void(const Parser&)> _on_response;
+    std::function<void(const Parser&)> _on_keepalive_reponse;
  protected:   
     // RTP端口,trackid idx 为数组下标  [AUTO-TRANSLATED:77c186bb]
     // RTP port, trackid idx is the array subscript
@@ -180,6 +188,11 @@ private:
     uint32_t _cseq_send = 1;
     std::string _content_base;
     std::string _control_url;
+
+    std::string _range_type;  // 新增：保存 range 类型
+    std::string _range_start_str;  // 新增：保存 clock 格式的起始时间
+    std::string _range_end_str;    // 新增：保存 clock 格式的结束时间
+
 protected:   
     Rtsp::eRtpType _rtp_type = Rtsp::RTP_TCP;
 
@@ -208,6 +221,8 @@ private:
     std::vector<RtcpContext::Ptr> _rtcp_context;
     // 用户自定义rtsp头
     StrCaseMap _custom_header;
+    // ssrc
+    uint32_t _ssrc[TrackMax] { };
 };
 
 } /* namespace mediakit */

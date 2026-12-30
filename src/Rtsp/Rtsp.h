@@ -53,7 +53,7 @@ typedef enum {
     XX(JPEG, TrackVideo, 26, 90000, 1, CodecJPEG)                                                                                                              \
     XX(nv, TrackVideo, 28, 90000, 1, CodecInvalid)                                                                                                             \
     XX(H261, TrackVideo, 31, 90000, 1, CodecInvalid)                                                                                                           \
-    XX(MPV, TrackVideo, 32, 90000, 1, CodecInvalid)                                                                                                            \
+    XX(MPV, TrackVideo, 32, 90000, 1, CodecMP2V)                                                                                                            \
     XX(MP2T, TrackVideo, 33, 90000, 1, CodecTS)                                                                                                           \
     XX(H263, TrackVideo, 34, 90000, 1, CodecInvalid)
 
@@ -145,6 +145,10 @@ public:
     std::string dumpString(size_t rtp_size) const;
 
 private:
+    // 校验固定头、csrc列表以及扩展头4字节是否都在报文内，非法时抛BadRtpException
+    // Validate that the fixed header, csrc list and 4-byte extension header fit in the packet;
+    // throw BadRtpException if invalid
+    void checkRtpHeaderSize(size_t rtp_size) const;
     // 返回有效负载偏移量  [AUTO-TRANSLATED:47496d37]
     // Return the valid payload offset
     size_t getPayloadOffset() const;
@@ -201,6 +205,7 @@ public:
     int track_index;
 
     static Ptr create();
+    void clone(const RtpPacket &that);
 
 private:
     friend class toolkit::ResourcePool_l<RtpPacket>;
@@ -237,6 +242,9 @@ public:
     float _duration = 0;
     float _start = 0;
     float _end = 0;
+    std::string _range_type;  // 新增：保存 range 类型，如 "npt" 或 "clock"
+    std::string _range_start_str;  // 新增：保存原始 range start 字符串（用于 clock 格式）
+    std::string _range_end_str;    // 新增：保存原始 range end 字符串（用于 clock 格式）
 
     std::map<char, std::string> _other;
     std::multimap<std::string, std::string> _attr;
@@ -257,11 +265,6 @@ public:
 public:
     bool _inited = false;
     uint8_t _interleaved = 0;
-    uint16_t _seq = 0;
-    uint32_t _ssrc = 0;
-    // 时间戳，单位毫秒  [AUTO-TRANSLATED:9513087f]
-    // Timestamp, unit: milliseconds
-    uint32_t _time_stamp = 0;
 };
 
 class SdpParser {

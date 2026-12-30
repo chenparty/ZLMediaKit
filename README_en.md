@@ -367,6 +367,11 @@ You can download the pre-compiled image from Docker Hub and start it:
 #This image is pushed by the GitHub continuous integration automatic compilation to keep up with the latest code (master branch)
 docker run -id -p 1935:1935 -p 8080:80 -p 8443:443 -p 8554:554 -p 10000:10000 -p 10000:10000/udp -p 8000:8000/udp -p 9000:9000/udp zlmediakit/zlmediakit:master
 ```
+```bash
+# This image is automatically built and pushed via GitHub Actions CI, stays up-to-date with the latest code (master branch), 
+# and includes the pymkui backend management system with a web-based UI.
+docker run -id -p 1935:1935 -p 8080:80 -p 8443:443 -p 8554:554 -p 10000:10000 -p 10000:10000/udp -p 8000:8000/udp -p 9000:9000/udp zlmediakit/zlmediakit:master_py
+```
 
 You can also compile the image based on the Dockerfile:
 
@@ -386,7 +391,6 @@ bash build_docker_images.sh
 - Media management platform
   - [GB28181 complete solution with web management website, supporting webrtc and h265 playback](https://github.com/648540858/wvp-GB28181-pro)
   - [Powerful media control and management interface platform, supporting GB28181](https://github.com/chatop2020/AKStream)
-  - [GB28181 server implemented in C++](https://github.com/any12345com/BXC_SipServer)
   - [GB28181 server implemented in Go](https://github.com/panjjo/gosip)
   - [Node-js version of GB28181 platform](https://gitee.com/hfwudao/GB28181_Node_Http)
   - [Hikvision ehome server implemented in Go](https://github.com/tsingeye/FreeEhome)
@@ -403,7 +407,6 @@ bash build_docker_images.sh
   - [Player supporting H265 based on wasm](https://github.com/numberwolf/h265web.js)
   - [WebSocket-fmp4 player based on MSE](https://github.com/v354412101/wsPlayer) 
   - [Domestic webrtc sdk(metaRTC)](https://github.com/metartc/metaRTC)
-  - [GB28181 player implemented in C++](https://github.com/any12345com/BXC_gb28181Player)
   - [Android RTCPlayer](https://github.com/leo94666/RTCPlayer)
 
 - Monitor

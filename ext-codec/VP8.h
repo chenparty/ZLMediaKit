@@ -20,7 +20,11 @@ public:
 
     bool keyFrame() const override {
         auto ptr = (uint8_t *) this->data() + this->prefixSize();
-        return !(*ptr & 0x01);
+        int size = this->size() - this->prefixSize();
+        if (size < 10) {
+            return false;
+        }
+        return !(*ptr & 0x01) && ptr[3] == 0x9D && ptr[4] == 0x01 && ptr[5] == 0x2A;
     }
     bool configFrame() const override { return false; }
     bool dropAble() const override { return false; }
@@ -41,7 +45,7 @@ public:
     toolkit::Buffer::Ptr getExtraData() const override;
     void setExtraData(const uint8_t *data, size_t size) override;
 private:
-    webm_vpx_t _vpx = {0};
+    webm_vpx_t _vpx {};
 };
 
 } // namespace mediakit

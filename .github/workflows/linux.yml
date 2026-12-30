@@ -6,36 +6,43 @@ jobs:
   build:
 
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # the last step posts the download link as an issue comment
+      issues: write
 
     steps:
-    - uses: actions/checkout@v1
+    - uses: actions/checkout@v1.2.0
 
     - name: 下载submodule源码
       run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
 
     - name: 下载 SRTP
-      uses: actions/checkout@v2
+      uses: actions/checkout@v2.8.0
       with:
         repository: cisco/libsrtp
         fetch-depth: 1
         ref: v2.3.0
         path: 3rdpart/libsrtp
+        persist-credentials: false
 
     - name: 下载 openssl
-      uses: actions/checkout@v2
+      uses: actions/checkout@v2.8.0
       with:
         repository: openssl/openssl
         fetch-depth: 1
         ref: OpenSSL_1_1_1
         path: 3rdpart/openssl
+        persist-credentials: false
 
     - name: 下载 usrsctp
-      uses: actions/checkout@v2
+      uses: actions/checkout@v2.8.0
       with:
         repository: sctplab/usrsctp
         fetch-depth: 1
         ref: 0.9.5.0
         path: 3rdpart/usrsctp
+        persist-credentials: false
 
     - name: 启动 Docker 容器, 在Docker 容器中执行脚本
       run: |
@@ -97,6 +104,9 @@ jobs:
           cd ../../
         
           mkdir -p linux_build && cd linux_build && cmake .. -DOPENSSL_ROOT_DIR=/root/install -DCMAKE_BUILD_TYPE=Release && make -j $(nproc)
+          # 执行门禁用例(见 tests/CMakeLists.txt 的 GATING_TESTS)，失败则中断流水线
+          # Run the gating cases (see GATING_TESTS in tests/CMakeLists.txt); a failure breaks the pipeline
+          ctest --output-on-failure
         "
 
     - name: 设置环境变量
@@ -107,7 +117,7 @@ jobs:
 
     - name: 打包二进制
       id: upload
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v4.6.2
       with:
         name: ${{ github.workflow }}_${{ env.BRANCH }}_${{ env.DATE }}
         path: release/*
@@ -115,8 +125,8 @@ jobs:
         retention-days: 90
 
     - name: issue评论
-      if: github.event_name != 'pull_request' && github.ref != 'refs/heads/feature/test'
-      uses: actions/github-script@v7
+      if: github.event_name != 'pull_request' && github.ref != 'refs/heads/feature/test' && vars.VERSION_ISSUE_NO != ''
+      uses: actions/github-script@v7.1.0
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         script: |

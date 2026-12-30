@@ -11,6 +11,7 @@
 #include "Recorder.h"
 #include "Common/config.h"
 #include "Util/File.h"
+#include "Util/util.h"
 #include "Common/MediaSource.h"
 #include "MP4Recorder.h"
 #include "HlsRecorder.h"
@@ -22,16 +23,35 @@ using namespace toolkit;
 
 namespace mediakit {
 
+static void checkMediaName(const string &name, const char *field) {
+    if (name.empty() || name.find('\\') != string::npos || name.find('\0') != string::npos) {
+        throw invalid_argument(string("invalid media ") + field + ": " + name);
+    }
+    for (const auto &seg : split(name, "/")) {
+        if (seg == "." || seg == "..") {
+            throw invalid_argument(string("invalid media ") + field + ": " + name);
+        }
+    }
+}
+
+void MediaTuple::check() const {
+    checkMediaName(vhost, "vhost");
+    checkMediaName(app, "app");
+    checkMediaName(stream, "stream");
+}
+
 string Recorder::getRecordPath(Recorder::type type, const MediaTuple& tuple, const string &customized_path) {
     GET_CONFIG(bool, enableVhost, General::kEnableVhost);
     switch (type) {
+        case Recorder::type_hls_fmp4:
         case Recorder::type_hls: {
             GET_CONFIG(string, hlsPath, Protocol::kHlsSavePath);
             string m3u8FilePath;
+            auto tail =  type == Recorder::type_hls ? "/hls.m3u8" : "/hls.fmp4.m3u8";
             if (enableVhost) {
-                m3u8FilePath = tuple.shortUrl() + "/hls.m3u8";
+                m3u8FilePath = tuple.shortUrl() + tail;
             } else {
-                m3u8FilePath = tuple.app + "/" + tuple.stream + "/hls.m3u8";
+                m3u8FilePath = tuple.app + "/" + tuple.stream + tail;
             }
             //Here we use the customized file path.
             if (!customized_path.empty()) {
@@ -53,20 +73,6 @@ string Recorder::getRecordPath(Recorder::type type, const MediaTuple& tuple, con
                 return File::absolutePath(mp4FilePath, customized_path);
             }
             return File::absolutePath(mp4FilePath, recordPath);
-        }
-        case Recorder::type_hls_fmp4: {
-            GET_CONFIG(string, hlsPath, Protocol::kHlsSavePath);
-            string m3u8FilePath;
-            if (enableVhost) {
-                m3u8FilePath = tuple.shortUrl() + "/hls.fmp4.m3u8";
-            } else {
-                m3u8FilePath = tuple.app + "/" + tuple.stream + "/hls.fmp4.m3u8";
-            }
-            // Here we use the customized file path.
-            if (!customized_path.empty()) {
-                return File::absolutePath(m3u8FilePath, customized_path);
-            }
-            return File::absolutePath(m3u8FilePath, hlsPath);
         }
         default: return "";
     }

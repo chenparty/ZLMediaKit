@@ -11,12 +11,17 @@
 #ifndef ZLMEDIAKIT_RTPCODEC_H
 #define ZLMEDIAKIT_RTPCODEC_H
 
+#include <limits>
 #include <memory>
 #include "Extension/Frame.h"
 #include "Util/RingBuffer.h"
 #include "Rtsp/Rtsp.h"
 
 namespace mediakit {
+
+// 防止恶意RTP流通过分片重组无限堆积内存; 单帧/单NALU的默认防御上限
+// Defensive cap for reassembled RTP frames/NALUs to prevent unbounded heap growth
+static constexpr size_t kMaxRtpReassemblySize = 16 * 1024 * 1024;
 
 class RtpRing {
 public:
@@ -68,6 +73,16 @@ public:
         if (ssrc == 0) {
             ssrc = ((uint64_t) this) & 0xFFFFFFFF;
         }
+        // Clamp MTU so getMaxSize() never underflows common codec headers
+        // or exceeds the 16-bit RTSP interleaved length field, while staying
+        // <= 200 so 188-byte TS RTP alignment is preserved.
+        static constexpr size_t kMinMtuSize = RtpPacket::kRtpHeaderSize + 16;
+        static constexpr size_t kMaxMtuSize = (std::numeric_limits<uint16_t>::max)();
+        if (mtu_size < kMinMtuSize) {
+            mtu_size = kMinMtuSize;
+        } else if (mtu_size > kMaxMtuSize) {
+            mtu_size = kMaxMtuSize;
+        }
         _pt = pt;
         _ssrc = ssrc;
         _mtu_size = mtu_size;
@@ -82,6 +97,7 @@ public:
         return _mtu_size - RtpPacket::kRtpHeaderSize;
     }
 
+    // Throws std::length_error if the RTP packet cannot fit the 16-bit RTSP length field.
     RtpPacket::Ptr makeRtp(TrackType type,const void *data, size_t len, bool mark, uint64_t stamp);
 
 private:

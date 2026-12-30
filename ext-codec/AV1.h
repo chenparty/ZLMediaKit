@@ -49,7 +49,7 @@ class AV1Track : public VideoTrackImp {
 public:
     using Ptr = std::shared_ptr<AV1Track>;
 
-    AV1Track() : VideoTrackImp(CodecAV1) {}
+    AV1Track() : VideoTrackImp(CodecAV1, 0, 0, 0) {}
 
     Track::Ptr clone() const override;
 
@@ -57,7 +57,7 @@ public:
     toolkit::Buffer::Ptr getExtraData() const override;
     void setExtraData(const uint8_t *data, size_t size) override;
 protected:
-    aom_av1_t _context = {0};
+    aom_av1_t _context {};
 };
 
 } // namespace mediakit

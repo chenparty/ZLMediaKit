@@ -68,6 +68,8 @@ public:
     void setMaxCacheSize(size_t max_cache_size);
 
 protected:
+    virtual void onReset() {};
+
     /**
      * 收到请求头
      * @param data 请求头数据
@@ -126,6 +128,12 @@ protected:
      * [AUTO-TRANSLATED:6dce48f8]
      */
     void setContentLen(ssize_t content_len);
+
+    /**
+     * 获取协议解析最大缓存大小
+     * Get the max cache size for protocol parsing
+     */
+    size_t maxCacheSize() const { return _max_cache_size; };
 
 private:
     ssize_t _content_len = 0;

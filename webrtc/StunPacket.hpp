@@ -97,7 +97,12 @@ public:
     // virtual std::string dump() = 0;
 
 protected:
-    const uint8_t * loadHeader(const uint8_t *buf);
+    // 解析属性头, 并与缓冲区长度校验(属性体必须完整落在 [buf, buf + len) 内);
+    // 校验失败返回 nullptr, 调用方必须立即返回 false
+    // Parse the attribute header and validate it against the buffer length
+    // (the attribute body must be fully contained in [buf, buf + len));
+    // returns nullptr on failure and the caller must return false immediately
+    const uint8_t * loadHeader(const uint8_t *buf, size_t len, size_t min_length = 0);
     uint8_t * storeHeader();
 
 protected:
@@ -182,7 +187,7 @@ public:
         Forbidden                   = 403, //禁止
         RequestTimedOut             = 408, //请求超时(客户端认为此事务已经失败)
         UnknownAttribute            = 420,
-        AllocationMismatch          = 438,
+        AllocationMismatch          = 437,
         StaleNonce                  = 438, //NONCE 不再有效,客户端应使用响应中的NONCE重试
         AddressFamilyNotSupported   = 440, //不支持的协议簇
         WrongCredentials            = 441, //凭据错误

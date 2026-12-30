@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "Stamp.h"
 
 // 时间戳最大允许跳变3秒，主要是防止网络抖动导致的跳变  [AUTO-TRANSLATED:144154de]
@@ -92,8 +93,15 @@ void Stamp::syncTo(Stamp &other, int count) {
     _sync_master = &other;
 }
 
+void Stamp::follow(Stamp &other) {
+    _follow = &other;
+}
+
 void Stamp::needSync() {
     ++_need_sync;
+    if (_follow) {
+        _follow_dts = _follow->_last_dts_in;
+    }
 }
 
 void Stamp::enableRollback(bool flag) {
@@ -106,6 +114,9 @@ void Stamp::reset() {
     _last_dts_in = 0;
     _last_dts_out = 0;
     _last_pts_out = 0;
+    _need_sync = 0;
+    _sync_master = nullptr;
+    _follow = nullptr;
 }
 
 // 限制dts回退  [AUTO-TRANSLATED:6bc53b31]
@@ -133,6 +144,21 @@ void Stamp::revise(int64_t dts, int64_t pts, int64_t &dts_out, int64_t &pts_out,
 // Audio and video timestamp synchronization
 void Stamp::revise_l(int64_t dts, int64_t pts, int64_t &dts_out, int64_t &pts_out, bool modifyStamp) {
     revise_l2(dts, pts, dts_out, pts_out, modifyStamp);
+    if (_follow && !modifyStamp && !_playback) {
+        // 自己的时间戳跳变后，等对方的下一帧才能确定是否整个流都跳变；对方中断时，保持自己的时间戳
+        // After the timestamp of itself jumps, whether the whole stream jumps is unknown until the next frame of the other one;
+        // keep the timestamp of itself when the other one is interrupted
+        if (_follow->_last_dts_in != _follow_dts) {
+            _follow_dts = _follow->_last_dts_in;
+            int64_t dts_diff = _last_dts_in - _follow_dts;
+            // 相差太大时，说明只有其中一个跳变了
+            // If the difference is too large, only one of them jumps
+            if (ABS(dts_diff) < 2000) {
+                _relative_stamp = _follow->_relative_stamp + dts_diff;
+            }
+        }
+        return;
+    }
     if (!_sync_master || modifyStamp || _playback) {
         // 自动生成时间戳或回放或同步完毕  [AUTO-TRANSLATED:a0b8f8bd]
         // Automatically generate timestamps or playback or synchronization is complete
@@ -241,6 +267,21 @@ int64_t Stamp::getRelativeStamp() const {
     return _relative_stamp;
 }
 
+void StampSync::addTrack(bool is_video, Stamp &stamp) {
+    auto &first = _first[is_video];
+    if (first) {
+        stamp.follow(*first);
+        return;
+    }
+    first = &stamp;
+    if (_first[true] && _first[false]) {
+        // 就绪前缓存的帧先输出视频，如果由音频比较，音频输出缓存时会被误认为落后；且视频的间隔更大，自己比较才能及时处理
+        // The cached video frames are output first, so the audio would be regarded as falling behind when its cache is output if the
+        // audio is compared; and the interval of the video is larger, so it is handled in time only if the video is compared
+        _first[true]->syncTo(*_first[false]);
+    }
+}
+
 bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
     bool ret = false;
     if (pts == _last_pts) {
@@ -254,11 +295,6 @@ bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
         // pts变了，尝试计算dts  [AUTO-TRANSLATED:f527d0f6]
         // pts changed, try to calculate dts
         ret = getDts_l(pts, dts);
-        if (ret) {
-            // 获取到了dts，保存本次结果  [AUTO-TRANSLATED:d6a5ce6d]
-            // Get the dts, save the current result
-            _last_dts = dts;
-        }
     }
 
     if (!ret) {
@@ -269,10 +305,79 @@ bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
         dts = pts;
     }
 
-    // 记录上次pts  [AUTO-TRANSLATED:4ecd474b]
-    // Record the last pts
+    // 记录本次结果，pts相同的后续帧(同一画面的其他slice等)使用相同的dts
+    // Record the result, the following frames with the same pts (such as other slices of the same picture) use the same dts
     _last_pts = pts;
+    _last_dts = dts;
     return ret;
+}
+
+uint64_t DtsGenerator::peekDts(uint64_t pts) const {
+    if (pts == _last_pts && _last_dts) {
+        // 与上一帧画面时间戳相同
+        // The same timestamp as the last picture
+        return _last_dts;
+    }
+    if (_sorter_max_size > 1 && _pts_sorter.size() >= _sorter_max_size) {
+        // 与getDts_l中有B帧时的算法一致
+        // The same algorithm as getDts_l if there are B-frames
+        return (std::min)(*_pts_sorter.begin() + _dts_pts_offset, pts);
+    }
+    return pts;
+}
+
+// 连续B帧的最大个数，x264和x265最多16个
+// The maximum number of consecutive B frames, which is 16 for x264 and x265
+static constexpr size_t kMaxBFrames = 16;
+
+void DtsGenerator::checkSorter(uint64_t pts) {
+    if (_sorter_max_size && pts < (_sorter_max_size == 1 ? _last_max_pts : *_pts_sorter.begin())) {
+        // pts比之前的都小，说明B帧比已知的多，或者时间戳回退了，重新统计B帧个数
+        // The pts is smaller than the previous ones, so there are more B frames than known, or the timestamp has gone back. Count the B frames again
+        // 缓存里的旧pts已失效，否则重新统计后会被当作dts放出去，导致dts大幅回退
+        // The old pts in the cache are stale, otherwise they are released as dts after counting again, which makes the dts go back a lot
+        _pts_sorter.clear();
+        _sorter_max_size = _count_sorter_max_size = 0;
+    }
+
+    if (!_sorter_max_size && (pts < _prev_max_pts || (pts <= _last_max_pts && _frames_since_last_max_pts > kMaxBFrames))) {
+        // B帧在最近两个非B帧之间显示，且连续个数有限，否则就是时间戳回退了，从头开始统计
+        // B frames are displayed between the last two non-B frames, and their number is limited. Otherwise, the timestamp has gone back, start all over
+        _pts_sorter.clear();
+        _last_max_pts = _prev_max_pts = 0;
+        _frames_since_last_max_pts = _count_sorter_max_size = 0;
+    }
+
+    if (pts > _last_max_pts) {
+        // pts时间戳增加了，那么说明这帧画面不是B帧(说明是P帧或关键帧)  [AUTO-TRANSLATED:4c5ef2b8]
+        // The pts timestamp has increased, which means that this frame is not a B frame (it means it is a P frame or a key frame)
+        if (!_sorter_max_size && _frames_since_last_max_pts && _count_sorter_max_size++ > 0) {
+            // 已经出现多次非B帧的情况，那么我们就能知道P帧间B帧的个数  [AUTO-TRANSLATED:fd747b3c]
+            // There have been multiple non-B frames, so we can know the number of B frames between P frames
+            _sorter_max_size = _frames_since_last_max_pts;
+            // 我们记录P帧间时间间隔(也就是多个B帧时间戳增量累计)  [AUTO-TRANSLATED:66c0cc14]
+            // We record the time interval between P frames (that is, the cumulative increment of multiple B frame timestamps)
+            _dts_pts_offset = (pts - _last_max_pts);
+            // 除以2，防止dts大于pts  [AUTO-TRANSLATED:52b5b3ab]
+            // Divide by 2 to prevent dts from being greater than pts
+            _dts_pts_offset /= 2;
+            // 只保留排序需要的pts，否则dts会落后太多
+            // Only keep the pts needed for sorting, otherwise the dts lags too much
+            while (_pts_sorter.size() > _sorter_max_size + 1) {
+                _pts_sorter.erase(_pts_sorter.begin());
+            }
+        }
+        // 遇到P帧或关键帧，连续B帧计数清零  [AUTO-TRANSLATED:537bb54d]
+        // When encountering a P frame or a key frame, the continuous B frame count is cleared
+        _frames_since_last_max_pts = 0;
+        _prev_max_pts = _last_max_pts;
+        // 记录上次非B帧的pts时间戳(同时也是dts)，用于统计连续B帧时间戳增量  [AUTO-TRANSLATED:194f8cdb]
+        // Record the pts timestamp of the last non-B frame (which is also dts), used to count the continuous B frame timestamp increment
+        _last_max_pts = pts;
+    }
+    // 如果pts时间戳小于上一个P帧，那么断定这个是B帧,我们记录B帧连续个数  [AUTO-TRANSLATED:1a7e33e2]
+    // If the pts timestamp is less than the previous P frame, then it is determined that this is a B frame, and we record the number of consecutive B frames
+    ++_frames_since_last_max_pts;
 }
 
 // 该算法核心思想是对pts进行排序，排序好的pts就是dts。  [AUTO-TRANSLATED:efb36e04]
@@ -280,41 +385,15 @@ bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
 // 排序有一定的滞后性，那么需要加上排序导致的时间戳偏移量  [AUTO-TRANSLATED:5ada843a]
 // Sorting has a certain lag, so it is necessary to add the timestamp offset caused by sorting
 bool DtsGenerator::getDts_l(uint64_t pts, uint64_t &dts) {
-    if (_sorter_max_size == 1) {
+    if (_sorter_max_size == 1 && pts > _last_max_pts) {
         // 没有B帧，dts就等于pts  [AUTO-TRANSLATED:9cfae4ea]
         // There is no B frame, dts is equal to pts
+        _prev_max_pts = _last_max_pts;
+        _last_max_pts = pts;
         dts = pts;
         return true;
     }
-
-    if (!_sorter_max_size) {
-        // 尚未计算出pts排序列队长度(也就是P帧间B帧个数)  [AUTO-TRANSLATED:8bedb754]
-        // The length of the pts sorting queue (that is, the number of B frames between P frames) has not been calculated yet
-        if (pts > _last_max_pts) {
-            // pts时间戳增加了，那么说明这帧画面不是B帧(说明是P帧或关键帧)  [AUTO-TRANSLATED:4c5ef2b8]
-            // The pts timestamp has increased, which means that this frame is not a B frame (it means it is a P frame or a key frame)
-            if (_frames_since_last_max_pts && _count_sorter_max_size++ > 0) {
-                // 已经出现多次非B帧的情况，那么我们就能知道P帧间B帧的个数  [AUTO-TRANSLATED:fd747b3c]
-                // There have been multiple non-B frames, so we can know the number of B frames between P frames
-                _sorter_max_size = _frames_since_last_max_pts;
-                // 我们记录P帧间时间间隔(也就是多个B帧时间戳增量累计)  [AUTO-TRANSLATED:66c0cc14]
-                // We record the time interval between P frames (that is, the cumulative increment of multiple B frame timestamps)
-                _dts_pts_offset = (pts - _last_max_pts);
-                // 除以2，防止dts大于pts  [AUTO-TRANSLATED:52b5b3ab]
-                // Divide by 2 to prevent dts from being greater than pts
-                _dts_pts_offset /= 2;
-            }
-            // 遇到P帧或关键帧，连续B帧计数清零  [AUTO-TRANSLATED:537bb54d]
-            // When encountering a P frame or a key frame, the continuous B frame count is cleared
-            _frames_since_last_max_pts = 0;
-            // 记录上次非B帧的pts时间戳(同时也是dts)，用于统计连续B帧时间戳增量  [AUTO-TRANSLATED:194f8cdb]
-            // Record the pts timestamp of the last non-B frame (which is also dts), used to count the continuous B frame timestamp increment
-            _last_max_pts = pts;
-        }
-        // 如果pts时间戳小于上一个P帧，那么断定这个是B帧,我们记录B帧连续个数  [AUTO-TRANSLATED:1a7e33e2]
-        // If the pts timestamp is less than the previous P frame, then it is determined that this is a B frame, and we record the number of consecutive B frames
-        ++_frames_since_last_max_pts;
-    }
+    checkSorter(pts);
 
     // pts放入排序缓存列队，缓存列队最大等于连续B帧个数  [AUTO-TRANSLATED:ff598a97]
     // Put pts into the sorting cache queue, the maximum cache queue is equal to the number of consecutive B frames
@@ -333,8 +412,9 @@ bool DtsGenerator::getDts_l(uint64_t pts, uint64_t &dts) {
         // Then we add the timestamp offset, which is basically equal to the dts of this frame
         dts = *it + _dts_pts_offset;
         if (dts > pts) {
-            // dts不能大于pts(基本不可能到达这个逻辑)  [AUTO-TRANSLATED:847c4531]
-            // dts cannot be greater than pts (it is basically impossible to reach this logic)
+            // dts不能大于pts，偏移量偏大时减小它，否则dts会来回跳变
+            // dts cannot be greater than pts, reduce the offset if it is too large, otherwise the dts jumps back and forth
+            _dts_pts_offset = pts - *it;
             dts = pts;
         }
 

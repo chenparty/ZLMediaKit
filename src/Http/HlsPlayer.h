@@ -11,6 +11,7 @@
 #ifndef HTTP_HLSPLAYER_H
 #define HTTP_HLSPLAYER_H
 
+#include <unordered_map>
 #include "Player/PlayerBase.h"
 #include "HttpTSPlayer.h"
 #include "HlsParser.h"
@@ -29,10 +30,13 @@ public:
 
     void start(const toolkit::EventPoller::Ptr &poller, TrackListener *listener);
     bool inputFrame(const Frame::Ptr &frame) override;
-    bool addTrack(const Track::Ptr &track) override { return _delegate.addTrack(track); }
+    bool addTrack(const Track::Ptr &track) override;
     void addTrackCompleted() override { _delegate.addTrackCompleted(); }
-    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); }
+    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); _first_stamp.clear(); }
     std::vector<Track::Ptr> getTracks(bool ready = true) const override { return _delegate.getTracks(ready); }
+    // 返回已进入媒体消费链的 frame 数，用于 HTTP-TS 输入健康检查。
+    // Return the number of frames entering the media pipeline for HTTP-TS health checks.
+    uint64_t getInputFrameCount() const { return _input_frame_count; }
     void pushTask(std::function<void()> task);
 
 private:
@@ -47,6 +51,10 @@ private:
     toolkit::Timer::Ptr _timer;
     MediaSinkDelegate _delegate;
     std::deque<std::pair<int64_t, std::function<void()> > > _frame_cache;
+    uint64_t _input_frame_count = 0;
+    // 就绪前收到首个音频后，各track的首帧时间戳
+    // The first timestamp of each track since the first audio is received before it is ready
+    std::unordered_map<int, uint64_t> _first_stamp;
 };
 
 class HlsPlayer: public  HttpClientImp, public PlayerBase, public HlsParser {
@@ -90,6 +98,9 @@ protected:
      * [AUTO-TRANSLATED:159a6559]
      */
     virtual void onPacket(const char *data, size_t len) = 0;
+    // TS 切片下载失败通知；派生类可清理该切片遗留的输入状态。
+    // Notify derived classes to clear input state left by a failed TS segment.
+    virtual void onSegmentDownloadFailed(const toolkit::SockException &ex) {}
 
 private:
     bool onParsed(bool is_m3u8_inner, int64_t sequence, const map<int, ts_segment> &ts_map) override;
@@ -99,6 +110,9 @@ private:
     bool onRedirectUrl(const std::string &url, bool temporary) override;
 
 private:
+    // 跟随主播放列表时使用的内部播放入口，不重置主播放列表深度
+    // Internal play entry used when following a master playlist; it does not reset the master depth.
+    void play_l(const std::string &url);
     void playDelay(float delay_sec = 0);
     float delaySecond();
     void fetchSegment();
@@ -130,6 +144,21 @@ private:
     int _timeout_multiple = MIN_TIMEOUT_MULTIPLE;
     int _try_fetch_index_times = 0;
     int _ts_download_failed_count = 0;
+    // RFC 8216 reload interval depends on whether the last media sequence
+    // changed. We intentionally keep this lightweight and only track the
+    // sequence number for live playlist refresh timing.
+    bool _playlist_reload_changed = true;
+    // RFC 8216 Section 4.3.4.2: master playlist URIs must resolve to media
+    // playlists. Only one master -> media hop is allowed; the depth stays at 1
+    // after following a master, so nested or cyclic masters (including a media
+    // playlist that later turns back into a master on refresh) are rejected
+    // instead of spinning in a zero-delay fetch loop.
+    int _master_depth = 0;
+    // 解析失败原因，由 onParsed() 写入、onResponseCompleted() 读取，
+    // 避免异常从 parse()/onResponseCompleted() 穿透到网络回调。
+    // Parse failure reason written by onParsed() and read by onResponseCompleted()
+    // so exceptions do not escape parse()/onResponseCompleted() into network callbacks.
+    std::string _parse_err_msg;
 
 protected:
     size_t _recvtotalbytes = 0;
@@ -145,6 +174,7 @@ public:
 private:
     //// HlsPlayer override////
     void onPacket(const char *data, size_t len) override;
+    void onSegmentDownloadFailed(const toolkit::SockException &ex) override;
 
 private:
     //// PlayerBase override////

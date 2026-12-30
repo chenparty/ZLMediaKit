@@ -787,7 +787,7 @@ const char* RtmpProtocol::handle_rtmp(const char *data, size_t len) {
     return ptr;
 }
 
-void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
+void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet, int depth) {
     auto &chunk_data = *packet;
     switch (chunk_data.type_id) {
         case MSG_ACK: {
@@ -878,6 +878,9 @@ void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
         }
 
         case MSG_WIN_SIZE: {
+            if (chunk_data.buffer.size() < 4) {
+                throw std::runtime_error("MSG_WIN_SIZE: Not enough data");
+            }
             // 如果窗口太小，会导致发送sendAcknowledgement时无限递归：https://github.com/ZLMediaKit/ZLMediaKit/issues/1839  [AUTO-TRANSLATED:05267962]
             // If the window is too small, it will cause infinite recursion when sending sendAcknowledgement: https://github.com/ZLMediaKit/ZLMediaKit/issues/1839
             // 窗口太大，也可能导致fms服务器认为播放器心跳超时  [AUTO-TRANSLATED:30147e88]
@@ -888,6 +891,9 @@ void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
         }
 
         case MSG_SET_PEER_BW: {
+            if (chunk_data.buffer.size() < 5) {
+                throw std::runtime_error("MSG_SET_PEER_BW: Not enough data");
+            }
             _bandwidth = load_be32(&chunk_data.buffer[0]);
             _band_limit_type =  chunk_data.buffer[4];
             TraceL << "MSG_SET_PEER_BW:" << _bandwidth << " " << (int)_band_limit_type;
@@ -895,6 +901,10 @@ void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
         }
 
         case MSG_AGGREGATE: {
+            if (depth > 0) {
+                // 聚合消息不允许嵌套，否则会导致递归处理，内存占用以O(N^2)增长
+                throw std::runtime_error("Nested aggregate message");
+            }
             auto ptr = (uint8_t *) chunk_data.buffer.data();
             auto ptr_tail = ptr + chunk_data.buffer.size();
             uint32_t latest_ts, timestamp;
@@ -910,10 +920,7 @@ void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
                 ts |= (*ptr << 24);
                 ptr += 1;
                 ptr += 3;
-                // 参考FFmpeg多拷贝了4个字节  [AUTO-TRANSLATED:d8aae4ae]
-                // Reference FFmpeg copied 4 more bytes
-                size += 4;
-                if (ptr + size > ptr_tail) {
+                if (ptr + size + 4 > ptr_tail) {
                     break;
                 }
                 if (!first_message) {
@@ -929,8 +936,8 @@ void RtmpProtocol::handle_chunk(RtmpPacket::Ptr packet) {
                 sub_packet.time_stamp = timestamp;
                 sub_packet.stream_index = chunk_data.stream_index;
                 sub_packet.chunk_id = chunk_data.chunk_id;
-                handle_chunk(std::move(sub_packet_ptr));
-                ptr += size;
+                handle_chunk(std::move(sub_packet_ptr), depth + 1);
+                ptr += size + 4;
             }
             break;
         }

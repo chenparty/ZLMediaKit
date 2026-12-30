@@ -28,8 +28,11 @@ MP4Demuxer::~MP4Demuxer() {
 void MP4Demuxer::openMP4(const string &file) {
     closeMP4();
 
+    if (File::is_dir(file)) {
+        throw std::runtime_error(string("打开文件失败(目标为目录):") + file);
+    }
     _mp4_file = std::make_shared<MP4FileDisk>();
-    _mp4_file->openFile(file.data(), "rb+");
+    _mp4_file->openFile(file.data(), "rb");
     _mov_reader = _mp4_file->createReader();
     getAllTracks();
     _duration_ms = mov_reader_getduration(_mov_reader.get());
@@ -59,12 +62,25 @@ int MP4Demuxer::getAllTracks() {
     return mov_reader_getinfo(_mov_reader.get(),&s_on_track,this);
 }
 
+int MP4Demuxer::makeTrackIndex(TrackType type) const {
+    // 不同mp4文件的track_id不会完全一致，因此以"同类型的第几个track"生成index，确保多文件时能互相对应且同类型的多个track不冲突
+    // The track_id differs between mp4 files, so the index is made from the ordinal of the track within its type,
+    // which matches the tracks of multiple files and keeps multiple tracks of the same type distinct
+    int index = type;
+    for (auto &pr : _tracks) {
+        if (pr.second->getTrackType() == type) {
+            index += TrackMax;
+        }
+    }
+    return index;
+}
+
 void MP4Demuxer::onVideoTrack(uint32_t track, uint8_t object, int width, int height, const void *extra, size_t bytes) {
     auto video = Factory::getTrackByCodecId(getCodecByMovId(object));
     if (!video) {
         return;
     }
-    video->setIndex(track);
+    video->setIndex(makeTrackIndex(TrackVideo));
     _tracks.emplace(track, video);
     if (extra && bytes) {
         video->setExtraData((uint8_t *)extra, bytes);
@@ -76,7 +92,7 @@ void MP4Demuxer::onAudioTrack(uint32_t track, uint8_t object, int channel_count,
     if (!audio) {
         return;
     }
-    audio->setIndex(track);
+    audio->setIndex(makeTrackIndex(TrackAudio));
     _tracks.emplace(track, audio);
     if (extra && bytes) {
         audio->setExtraData((uint8_t *)extra, bytes);
@@ -150,16 +166,21 @@ Frame::Ptr MP4Demuxer::makeFrame(uint32_t track_id, Buffer::Ptr buf, int64_t pts
         case CodecH265: {
             auto bytes = buf->size();
             auto data = buf->data();
-            auto offset = 0u;
+            size_t offset = 0;
             while (offset < bytes) {
+                if (bytes - offset < 4) {
+                    // 剩余数据不足一个 NAL 长度字段，拒绝畸形样本
+                    return nullptr;
+                }
                 uint32_t frame_len;
                 memcpy(&frame_len, data + offset, 4);
                 frame_len = ntohl(frame_len);
-                if (frame_len + offset + 4 > bytes) {
+                if (frame_len > bytes - offset - 4) {
+                    // 使用减法校验，避免 frame_len + offset + 4 在 32 位上溢出
                     return nullptr;
                 }
                 memcpy(data + offset, "\x00\x00\x00\x01", 4);
-                offset += (frame_len + 4);
+                offset += (static_cast<size_t>(frame_len) + 4);
             }
             ret = Factory::getFrameFromBuffer(codec, std::move(buf), dts, pts);
             break;
@@ -171,7 +192,7 @@ Frame::Ptr MP4Demuxer::makeFrame(uint32_t track_id, Buffer::Ptr buf, int64_t pts
         }
     }
     if (ret) {
-        ret->setIndex(track_id);
+        ret->setIndex(it->second->getIndex());
         it->second->inputFrame(ret);
     }
     return ret;
@@ -194,10 +215,46 @@ uint64_t MP4Demuxer::getDurationMS() const {
 
 /////////////////////////////////////////////////////////////////////////////////
 
-void MultiMP4Demuxer::openMP4(const string &files_string) {
+static string normalizePathSeparators(string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
+static string ensureTrailingSlash(string path) {
+    if (!path.empty() && path.back() != '/') {
+        path.push_back('/');
+    }
+    return path;
+}
+
+// 把文件路径限制在root_dir目录内（词法层，统一处理 '/' 与 '\' 分隔符，拒绝 NUL 与任何 '..' 段，且结果必须位于 root_dir 内）
+// Restrict a file path within root_dir at the lexical level (normalizing '/' and '\', rejecting NUL and any '..' segment,
+// and requiring the resolved path to remain strictly inside root_dir).
+static string limitToRootDir(const string &file, string root_dir) {
+    if (file.find('\0') != string::npos) {
+        throw std::invalid_argument("invalid mp4 path containing NUL");
+    }
+    root_dir = ensureTrailingSlash(File::absolutePath("", normalizePathSeparators(std::move(root_dir))));
+    string normalized = normalizePathSeparators(file);
+    // 已经是root_dir内的完整路径时先去掉该前缀，其他路径一律视为相对root_dir的路径
+    string relative = start_with(normalized, root_dir) ? normalized.substr(root_dir.size()) : normalized;
+    for (const auto &seg : split(relative, "/")) {
+        if (seg == "..") {
+            throw std::invalid_argument(string("mp4 path escapes root directory: ") + file);
+        }
+    }
+    auto resolved = File::absolutePath(relative, root_dir);
+    if (!start_with(resolved, root_dir) || resolved.size() <= root_dir.size()) {
+        throw std::invalid_argument(string("mp4 path escapes root directory: ") + file);
+    }
+    return resolved;
+}
+
+void MultiMP4Demuxer::openMP4(const string &files_string, const string &root_dir) {
     std::vector<std::string> files;
-    if (File::is_dir(files_string)) {
-        File::scanDir(files_string, [&](const string &path, bool is_dir) {
+    const string dir_candidate = root_dir.empty() ? files_string : limitToRootDir(files_string, root_dir);
+    if (File::is_dir(dir_candidate)) {
+        File::scanDir(dir_candidate, [&](const string &path, bool is_dir) {
             if (!is_dir && end_with(path, ".mp4")) {
                 files.emplace_back(path);
             }
@@ -206,6 +263,12 @@ void MultiMP4Demuxer::openMP4(const string &files_string) {
         std::sort(files.begin(), files.end());
     } else {
         files = split(files_string, ";");
+        if (!root_dir.empty()) {
+            // 拆分后才得到真正要打开的文件，所以必须在此处逐个限制目录
+            for (auto &file : files) {
+                file = limitToRootDir(file, root_dir);
+            }
+        }
     }
 
     uint64_t duration_ms = 0;
@@ -218,10 +281,7 @@ void MultiMP4Demuxer::openMP4(const string &files_string) {
     CHECK(!_demuxers.empty());
     _it = _demuxers.begin();
     for (auto &track : _it->second->getTracks(false)) {
-        auto clone_track(track->clone());
-        clone_track->setIndex(clone_track->getTrackType());
-        _tracks.emplace(clone_track->getIndex(), clone_track);
-        DebugL << "track index: " << track->getIndex() << " -> " << clone_track->getIndex();
+        _tracks.emplace(track->getIndex(), track->clone());
     }
 }
 
@@ -244,15 +304,21 @@ int64_t MultiMP4Demuxer::seekTo(int64_t stamp_ms) {
 }
 
 Frame::Ptr MultiMP4Demuxer::readFrame(bool &keyFrame, bool &eof) {
+    if (_it == _demuxers.end()) {
+        // 上次已经读到最后一个文件的结尾
+        // The end of the last file was already reached
+        keyFrame = false;
+        eof = true;
+        return nullptr;
+    }
     for (;;) {
         auto ret = _it->second->readFrame(keyFrame, eof);
         if (ret) {
-            ret->setIndex(ret->getTrackType());
+            auto ret2 = std::make_shared<FrameStamp>(ret);
+            ret2->setStamp(_it->first + ret->dts(), _it->first + ret->pts());
+            ret = std::move(ret2);
             auto it = _tracks.find(ret->getIndex());
             if (it != _tracks.end()) {
-                auto ret2 = std::make_shared<FrameStamp>(ret);
-                ret2->setStamp(_it->first + ret->dts(), _it->first + ret->pts());
-                ret = std::move(ret2);
                 it->second->inputFrame(ret);
             }
         }

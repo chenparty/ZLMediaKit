@@ -11,7 +11,7 @@ const size_t ControlPacket::HEADER_SIZE;
 const size_t HandshakePacket::HS_CONTENT_MIN_SIZE;
 
 bool DataPacket::isDataPacket(uint8_t *buf, size_t len) {
-    if (len < HEADER_SIZE) {
+    if (!buf || len < HEADER_SIZE) {
         WarnL << "data size" << len << " less " << HEADER_SIZE;
         return false;
     }
@@ -22,6 +22,10 @@ bool DataPacket::isDataPacket(uint8_t *buf, size_t len) {
 }
 
 uint32_t DataPacket::getSocketID(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE) {
+        WarnL << "data size " << len << " less than data socket id header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     ptr += 12;
     return loadUint32(ptr);
@@ -153,7 +157,7 @@ size_t DataPacket::payloadSize() {
 }
 
 bool ControlPacket::isControlPacket(uint8_t *buf, size_t len) {
-    if (len < HEADER_SIZE) {
+    if (!buf || len < HEADER_SIZE) {
         WarnL << "data size" << len << " less " << HEADER_SIZE;
         return false;
     }
@@ -164,12 +168,20 @@ bool ControlPacket::isControlPacket(uint8_t *buf, size_t len) {
 }
 
 uint16_t ControlPacket::getControlType(uint8_t *buf, size_t len) {
+    if (!buf || len < 2) {
+        WarnL << "data size " << len << " less than control type header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     uint16_t control_type = (ptr[0] & 0x7f) << 8 | ptr[1];
     return control_type;
 }
 
 uint16_t ControlPacket::getSubType(uint8_t *buf, size_t len) {
+    if (!buf || len < 4) {
+        WarnL << "data size " << len << " less than control subtype header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     uint16_t subtype = loadUint16(ptr + 2);
     return subtype;
@@ -236,6 +248,10 @@ size_t ControlPacket::size() const {
 }
 
 uint32_t ControlPacket::getSocketID(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE) {
+        WarnL << "data size " << len << " less than control socket id header";
+        return 0;
+    }
     return loadUint32(buf + 12);
 }
 
@@ -340,13 +356,27 @@ bool HandshakePacket::loadFromData(uint8_t *buf, size_t len) {
 
 bool HandshakePacket::loadExtMessage(uint8_t *buf, size_t len) {
     uint8_t *ptr = buf;
+    uint8_t *end = buf + len;
     ext_list.clear();
     uint16_t type;
     uint16_t length;
     HSExt::Ptr ext;
-    while (ptr < buf + len) {
+    while (ptr < end) {
+        // Ensure the 4-byte extension block header is fully present
+        if (static_cast<size_t>(end - ptr) < 4) {
+            WarnL << "truncated HS EXT header, remaining=" << (end - ptr);
+            break;
+        }
         type = loadUint16(ptr);
         length = loadUint16(ptr + 2);
+        // Attacker-controlled length: verify the declared block size fits in the datagram
+        // before handing it to any loader (which may memcpy the declared length).
+        const size_t block_size = static_cast<size_t>(length) * 4 + 4;
+        if (block_size > static_cast<size_t>(end - ptr)) {
+            WarnL << "HS EXT block exceeds datagram, type=" << type
+                  << " declared=" << block_size << " remaining=" << (end - ptr);
+            break;
+        }
         switch (type) {
             case HSExt::SRT_CMD_HSREQ:
             case HSExt::SRT_CMD_HSRSP: ext = std::make_shared<HSExtMessage>(); break;
@@ -357,7 +387,7 @@ bool HandshakePacket::loadExtMessage(uint8_t *buf, size_t len) {
             default: WarnL << "not support ext " << type; break;
         }
         if (ext) {
-            if (ext->loadFromData(ptr, length * 4 + 4)) {
+            if (ext->loadFromData(ptr, block_size)) {
                 ext_list.push_back(std::move(ext));
             } else {
                 WarnL << "parse HS EXT failed type=" << type << " len=" << length;
@@ -365,7 +395,7 @@ bool HandshakePacket::loadExtMessage(uint8_t *buf, size_t len) {
             ext = nullptr;
         }
 
-        ptr += length * 4 + 4;
+        ptr += block_size;
     }
     return true;
 }
@@ -453,11 +483,19 @@ bool HandshakePacket::isHandshakePacket(uint8_t *buf, size_t len) {
 }
 
 uint32_t HandshakePacket::getHandshakeType(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE + HS_CONTENT_MIN_SIZE) {
+        WarnL << "data size " << len << " less than handshake header";
+        return 0;
+    }
     uint8_t *ptr = buf + HEADER_SIZE + 5 * 4;
     return loadUint32(ptr);
 }
 
 uint32_t HandshakePacket::getSynCookie(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE + HS_CONTENT_MIN_SIZE) {
+        WarnL << "data size " << len << " less than handshake header";
+        return 0;
+    }
     uint8_t *ptr = buf + HEADER_SIZE + 7 * 4;
     return loadUint32(ptr);
 }
@@ -565,11 +603,25 @@ bool NAKPacket::loadFromData(uint8_t *buf, size_t len) {
     LostPair lost;
     while (ptr < end) {
         if ((*ptr) & 0x80) {
+            // 区间模式需要读取8字节，剩余不足则为畸形包  [AUTO-TRANSLATED:e33c05c1]
+            // Range mode reads 8 bytes; insufficient remainder means malformed packet
+            if ((size_t)(end - ptr) < 8) {
+                WarnL << "malformed NAK packet: truncated range CIF, remaining " << (size_t)(end - ptr) << " bytes";
+                lost_list.clear();
+                return false;
+            }
             lost.first = loadUint32(ptr) & 0x7fffffff;
             lost.second = loadUint32(ptr + 4) & 0x7fffffff;
             lost.second += 1;
             ptr += 8;
         } else {
+            // 单点模式需要读取4字节，剩余不足则为畸形包  [AUTO-TRANSLATED:e33c05c1]
+            // Single mode reads 4 bytes; insufficient remainder means malformed packet
+            if ((size_t)(end - ptr) < 4) {
+                WarnL << "malformed NAK packet: truncated single CIF, remaining " << (size_t)(end - ptr) << " bytes";
+                lost_list.clear();
+                return false;
+            }
             lost.first = loadUint32(ptr);
             lost.second = lost.first + 1;
             ptr += 4;

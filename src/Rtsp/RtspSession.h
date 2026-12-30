@@ -163,6 +163,8 @@ private:
     // 配合onRcvPeerUdpData使用  [AUTO-TRANSLATED:811d2d1a]
     // Used in conjunction with onRcvPeerUdpData
     void startListenPeerUdpData(int track_idx);
+    // 校验udp数据携带的interleaved是否属于本会话已SETUP的track
+    bool checkUdpInterleaved(int interleaved, int &track_idx) const;
     // //rtsp专有认证相关////  [AUTO-TRANSLATED:0f021bb5]
     // // RTSP specific authentication related ////
     // 认证成功  [AUTO-TRANSLATED:e1bafff3]
@@ -196,11 +198,21 @@ private:
     // 设置socket标志  [AUTO-TRANSLATED:4086e686]
     // Set socket flag
     void setSocketFlags();
+    // 获取rtp ssrc/seq/时间戳等信息
+    void getRtpTrackInfo(bool use_gop);
 
 private:
-    // 是否已经触发on_play事件  [AUTO-TRANSLATED:49c937ce]
-    // Whether the on_play event has been triggered
+    // 是否on_play鉴权已通过  [AUTO-TRANSLATED:49c937ce]
+    // Whether the on_play authentication has passed
     bool _emit_on_play = false;
+    // 是否on_play鉴权进行中  [AUTO-TRANSLATED:49c937cf]
+    // Whether the on_play authentication is in progress
+    bool _on_play_pending = false;
+    // 同一个连接只能播放或推流，否则推流请求会改变正在播放(鉴权)的流
+    // A connection can only be used to play or publish, otherwise the publish request would change the stream being played
+    // (authenticated)
+    bool _is_player = false;
+    bool _is_pusher = false;
     bool _send_sr_rtcp[2] = {true, true};
     // 断连续推延时  [AUTO-TRANSLATED:13ad578a]
     // Delay in continuous pushing
@@ -211,6 +223,8 @@ private:
     // 收到的seq，回复时一致  [AUTO-TRANSLATED:64544fb4]
     // Received seq, consistent when replying
     int _cseq = 0;
+    // rtsp src duration
+    float _duration { 0 };
     // 消耗的总流量  [AUTO-TRANSLATED:45ad2785]
     // Total traffic consumed
     uint64_t _bytes_usage = 0;
@@ -269,6 +283,18 @@ private:
     // 统计rtp并发送rtcp  [AUTO-TRANSLATED:0ac2b665]
     // Count RTP and send RTCP
     std::vector<RtcpContext::Ptr> _rtcp_context;
+
+    struct RtpTrackInfo {
+        uint32_t ssrc { 0 };
+        uint16_t seq { 0 };
+        // rtp原始时间戳
+        uint32_t time_stamp { 0 };
+        uint64_t time_stamp_ms { 0 };
+        operator bool() const { return ssrc != 0 || seq != 0 || time_stamp != 0 || time_stamp_ms != 0; }
+    };
+
+    RtpTrackInfo _rtp_info[2];
+    std::function<bool(const RtspMediaSource::RingDataType &pack, bool is_key)> _on_send_rtp;
 };
 
 /**

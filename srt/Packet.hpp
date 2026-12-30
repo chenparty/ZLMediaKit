@@ -28,6 +28,9 @@ static const size_t ETH_MAX_MTU_SIZE = 1500;
 // Maximum payload size of an SRT packet.
 static const size_t SRT_MAX_PAYLOAD_SIZE = ETH_MAX_MTU_SIZE - SRT_DATA_HDR_SIZE;
 
+// Minimum MTU that can carry one 188-byte MPEG-TS packet.
+static const size_t SRT_MIN_TS_MTU_SIZE = SRT_DATA_HDR_SIZE + 188;
+
 /*
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -437,7 +440,10 @@ public:
         _data = BufferRaw::create();
         _data->assign((char *)buf, len);
         loadHeader();
-        assert(sub_type == HSExt::SRT_CMD_KMREQ || sub_type == HSExt::SRT_CMD_KMRSP);
+        if (sub_type != HSExt::SRT_CMD_KMREQ && sub_type != HSExt::SRT_CMD_KMRSP) {
+            WarnL << "not a key material packet, sub_type=" << sub_type;
+            return false;
+        }
         return KeyMaterial::loadFromData(buf + HEADER_SIZE, len - HEADER_SIZE);
     }
 

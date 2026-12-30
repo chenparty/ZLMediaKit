@@ -21,6 +21,12 @@
 #include <cmath>
 #include <iomanip>
 #include <set>
+#include <cstring>
+#include <ctime>
+
+#if defined(_WIN32)
+#include "Util/strptime_win.h"
+#endif
 
 using namespace toolkit;
 using namespace std;
@@ -66,6 +72,10 @@ void RtspPlayer::teardown() {
 }
 
 void RtspPlayer::play(const string &strUrl) {
+    play(strUrl, false);
+}
+
+void RtspPlayer::play(const string &strUrl, bool from_redirect) {
     RtspUrl url;
     try {
         url.parse(strUrl);
@@ -76,14 +86,24 @@ void RtspPlayer::play(const string &strUrl) {
 
     teardown();
 
-    if (url._user.size()) {
-        (*this)[Client::kRtspUser] = url._user;
-    }
-    if (url._passwd.size()) {
-        (*this)[Client::kRtspPwd] = url._passwd;
-        (*this)[Client::kRtspPwdIsMD5] = false;
+    bool same_origin = url.sameOrigin(_origin_url);
+    if (from_redirect && !same_origin) {
+        // 跨源重定向：清除源站凭据，且不使用 Location 中的 userinfo
+        erase(Client::kRtspUser);
+        erase(Client::kRtspPwd);
+        erase(Client::kRtspPwdIsMD5);
+    } else {
+        // 首次连接或同源重定向：Location 显式 userinfo 优先，否则沿用已有凭据
+        if (url._user.size()) {
+            (*this)[Client::kRtspUser] = url._user;
+        }
+        if (url._passwd.size()) {
+            (*this)[Client::kRtspPwd] = url._passwd;
+            (*this)[Client::kRtspPwdIsMD5] = false;
+        }
     }
 
+    _origin_url = url;
     _play_url = url._url;
     _rtp_type = (Rtsp::eRtpType)(int)(*this)[Client::kRtpType];
     _beat_type = (*this)[Client::kRtspBeatType].as<int>();
@@ -187,7 +207,7 @@ bool RtspPlayer::handleResponse(const std::string &cmd, const Parser &parser, se
         if (newUrl.empty()) {
             throw std::runtime_error("未找到Location字段(跳转url)");
         }
-        play(newUrl);
+        play(newUrl, true);
         return false;
     }
     if (parser.status() != "200") {
@@ -204,20 +224,42 @@ void RtspPlayer::handleResDESCRIBE(const Parser &parser) {
     if (_content_base.empty()) {
         _content_base = _play_url;
     }
-    if (_content_base.back() == '/') {
-        _content_base.pop_back();
-    }
+    // 保留 Content-Base 末尾斜杠:部分 rtsp 服务器(如 Alltech)对 PLAY 等请求 URL 做精确匹配,
+    // 需要发送与 Content-Base 完全一致的 URL(含末尾斜杠),否则返回 404 或断开连接
+    // SETUP 拼接 track 时由 SdpTrack::getControlUrl 去掉重复斜杠
+    // Keep trailing slash in Content-Base: some RTSP servers (e.g. Alltech) match request URLs exactly,
+    // the PLAY URL must match Content-Base verbatim (including trailing slash), otherwise 404 or disconnect.
+    // Duplicate slashes in SETUP are prevented by SdpTrack::getControlUrl
 
     // 解析sdp  [AUTO-TRANSLATED:ed3f07fe]
     // Parse SDP
     SdpParser sdpParser(parser.content());
 
+    // 保存 range 信息（从第一个 track 获取）
+    auto tracks = sdpParser.getAvailableTrack();
+    if (!tracks.empty()) {
+        auto title_track = sdpParser.getTrack(TrackTitle);
+        if (title_track && !title_track->_range_type.empty()) {
+            _range_type = title_track->_range_type;
+            _range_start_str = title_track->_range_start_str;
+            _range_end_str = title_track->_range_end_str;
+        } else if (!tracks.empty() && !tracks[0]->_range_type.empty()) {
+            _range_type = tracks[0]->_range_type;
+            _range_start_str = tracks[0]->_range_start_str;
+            _range_end_str = tracks[0]->_range_end_str;
+        }
+    }
     _control_url = sdpParser.getControlUrl(_content_base);
 
     string sdp;
     auto play_track = (TrackType)((int)(*this)[Client::kPlayTrack] - 1);
     if (play_track != TrackInvalid) {
         auto track = sdpParser.getTrack(play_track);
+        if (!track || play_track == TrackTitle) {
+            // 上游没有所选的track(或选择的不是音视频)，回报播放失败，由上层决定是否重试
+            // The upstream does not have the selected track (or it is neither audio nor video), report the failure and let the caller retry
+            throw std::runtime_error(StrPrinter << "sdp中没有所选的track:" << getTrackString(play_track));
+        }
         _sdp_track.emplace_back(track);
         auto title_track = sdpParser.getTrack(TrackTitle);
         sdp = (title_track ? title_track->toString() : "") + track->toString();
@@ -265,18 +307,17 @@ void RtspPlayer::sendSetup(unsigned int track_idx) {
         case Rtsp::RTP_TCP: {
             sendRtspRequest(
                 "SETUP", control_url,
-                { "Transport", StrPrinter << "RTP/AVP/TCP;unicast;interleaved=" << track_idx * 2 << "-" << track_idx * 2 + 1 << ";mode=play" });
+                { "Transport", StrPrinter << "RTP/AVP/TCP;unicast;interleaved=" << track_idx * 2 << "-" << track_idx * 2 + 1 << ";mode=\"PLAY\"" });
         } break;
         case Rtsp::RTP_MULTICAST: {
-            sendRtspRequest("SETUP", control_url, { "Transport", "RTP/AVP;multicast;mode=play" });
+            sendRtspRequest("SETUP", control_url, { "Transport", "RTP/AVP;multicast;mode=\"PLAY\"" });
         } break;
         case Rtsp::RTP_UDP: {
             createUdpSockIfNecessary(track_idx);
             sendRtspRequest(
                 "SETUP", control_url,
                 { "Transport",
-                  StrPrinter << "RTP/AVP;unicast;client_port=" << _rtp_sock[track_idx]->get_local_port() << "-" << _rtcp_sock[track_idx]->get_local_port()
-                             << ";mode=play" });
+                  StrPrinter << "RTP/AVP;unicast;client_port=" << _rtp_sock[track_idx]->get_local_port() << "-" << _rtcp_sock[track_idx]->get_local_port() << ";mode=\"PLAY\"" });
         } break;
         default: break;
     }
@@ -304,9 +345,9 @@ void RtspPlayer::handleResSETUP(const Parser &parser, unsigned int track_idx) {
     RtspSplitter::enableRecvRtp(_rtp_type == Rtsp::RTP_TCP);
     string ssrc = transport_map["ssrc"];
     if (!ssrc.empty()) {
-        sscanf(ssrc.data(), "%x", &_sdp_track[track_idx]->_ssrc);
+        sscanf(ssrc.data(), "%x", &_ssrc[track_idx]);
     } else {
-        _sdp_track[track_idx]->_ssrc = 0;
+        _ssrc[track_idx] = 0;
     }
 
     if (_rtp_type == Rtsp::RTP_TCP) {
@@ -341,7 +382,9 @@ void RtspPlayer::handleResSETUP(const Parser &parser, unsigned int track_idx) {
             pRtcpSockRef = createSocket();
             // 目前组播仅支持ipv4  [AUTO-TRANSLATED:8215bfd2]
             // Currently, multicast only supports IPv4
-            if (!pRtcpSockRef->bindUdpSock(0, "0.0.0.0")) {
+            // 随机端口不能开启端口复用，否则可能与其他socket共用同一个端口
+            // Port reuse must be disabled for a random port, otherwise it may share the port with another socket
+            if (!pRtcpSockRef->bindUdpSock(0, "0.0.0.0", false)) {
                 // 分配端口失败  [AUTO-TRANSLATED:59ecd25d]
                 // Port allocation failed
                 throw runtime_error("open udp socket failed");
@@ -446,7 +489,11 @@ void RtspPlayer::sendOptions() {
 }
 
 void RtspPlayer::sendKeepAlive() {
-    _on_response = [](const Parser &parser) {};
+    if (_play_check_timer)
+    {
+        WarnL << "receive RTP packet before handleResPAUSE";
+    }
+    _on_keepalive_reponse = [](const Parser &parser) {};
     if (_supported_cmd.find("GET_PARAMETER") != _supported_cmd.end()) {
         // 支持GET_PARAMETER，用此命令保活  [AUTO-TRANSLATED:b45cd737]
         // Support GET_PARAMETER, use this command to keep alive
@@ -464,10 +511,54 @@ void RtspPlayer::sendPause(int type, uint32_t seekMS) {
     // Start or pause RTSP
     switch (type) {
         case type_pause: sendRtspRequest("PAUSE", _control_url, {}); break;
-        case type_play:
-        case type_seek:
-            sendRtspRequest("PLAY", _control_url, { "Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-" });
-            break;
+        // _content_base 已保留 Content-Base 末尾斜杠,PLAY 直接使用即可
+        // _content_base retains the trailing slash from Content-Base, use it directly for PLAY
+        case type_play: sendRtspRequest("PLAY", _content_base); break;
+        case type_seek: {
+            std::string range_header;
+            if (_range_type == "clock" && !_range_start_str.empty()) {
+                // clock 格式：需要计算新的时间
+                // 解析起始时间：20251123T000000Z
+                struct tm tm_start;
+                const char *start_str = _range_start_str.c_str();
+                if (strptime(start_str, "%Y%m%dT%H%M%SZ", &tm_start) != nullptr) {
+                    // 转换为 time_t，加上 seekMS 毫秒
+#if defined(_WIN32)
+                    time_t start_time = _mkgmtime(&tm_start);
+#else
+                    time_t start_time = timegm(&tm_start);
+#endif
+                    start_time += seekMS / 1000; // 加上秒数
+
+                    // 格式化新的时间
+                    struct tm tm_new;
+#if defined(_WIN32)
+                    auto gmtime_ret = gmtime_s(&tm_new, &start_time);
+                    if (gmtime_ret == 0)
+#else
+                    auto gmtime_ret = gmtime_r(&start_time, &tm_new);
+                    if (gmtime_ret != nullptr)
+#endif
+                    {
+                        char new_time[32];
+                        strftime(new_time, sizeof(new_time), "%Y%m%dT%H%M%SZ", &tm_new);
+
+                        // 构建 Range 头
+                        range_header = StrPrinter << "clock=" << new_time << "-" << _range_end_str;
+                    } else {
+                        // 解析失败，回退到 npt 格式
+                        range_header = StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-";
+                    }
+                } else {
+                    // 解析失败，回退到 npt 格式
+                    range_header = StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-";
+                }
+            } else {
+                // npt 格式或其他格式
+                range_header = StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-";
+            }
+            sendRtspRequest("PLAY", _control_url, { "Range", range_header });
+        } break;
         case type_speed: speed(_speed); break;
         default:
             WarnL << "unknown type : " << type;
@@ -482,6 +573,10 @@ void RtspPlayer::pause(bool bPause) {
 
 void RtspPlayer::speed(float speed) {
     sendRtspRequest("PLAY", _control_url, { "Scale", StrPrinter << speed });
+}
+
+void RtspPlayer::seekTo(uint32_t pos) {
+    seekToMilliSecond(pos * 1000);
 }
 
 void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
@@ -532,6 +627,10 @@ void RtspPlayer::onWholeRtspPacket(Parser &parser) {
     try {
         decltype(_on_response) func;
         _on_response.swap(func);
+        if (!func)
+        {
+            _on_keepalive_reponse.swap(func);
+        }
         if (func) {
             func(parser);
         }
@@ -553,6 +652,10 @@ void RtspPlayer::onRtpPacket(const char *data, size_t len) {
         if (trackIdx == -1) {
             return;
         }
+        auto ssrc = _ssrc[trackIdx];
+        if (ssrc && ssrc != ntohl(header->ssrc)) {
+            WarnL << "ssrc not expected: " << ntohl(header->ssrc) << " != " << ssrc << ", track index: " << trackIdx;
+        }
         handleOneRtp(
             trackIdx, _sdp_track[trackIdx]->_type, _sdp_track[trackIdx]->_samplerate, (uint8_t *)data + RtpPacket::kRtpTcpHeaderSize,
             len - RtpPacket::kRtpTcpHeaderSize);
@@ -568,6 +671,10 @@ void RtspPlayer::onRtpPacket(const char *data, size_t len) {
 // 此处预留rtcp处理函数  [AUTO-TRANSLATED:30c3afa8]
 // Reserved for RTCP processing function
 void RtspPlayer::onRtcpPacket(int track_idx, SdpTrack::Ptr &track, uint8_t *data, size_t len) {
+    // 防止越界索引或空指针虚调用，与 RtspSession 侧保持一致
+    if (track_idx < 0 || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return;
+    }
     auto rtcp_arr = RtcpHeader::loadFromBytes((char *)data, len);
     for (auto &rtcp : rtcp_arr) {
         _rtcp_context[track_idx]->onRtcp(rtcp);
@@ -694,6 +801,14 @@ void RtspPlayer::sendRtspRequest(const string &cmd, const string &url, const Str
         for (auto &pr : _custom_header) {
             header[pr.first] = pr.second;
         }
+    }
+
+    // Some RTSP servers require CSeq before Authorization.
+    // StrCaseMap sorts by header name, so serialize CSeq separately first.
+    auto cseq = header.find("CSeq");
+    if (cseq != header.end()) {
+        printer << cseq->first << ": " << cseq->second << "\r\n";
+        header.erase(cseq);
     }
 
     for (auto &pr : header) {

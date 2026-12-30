@@ -137,8 +137,13 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
     _media_info.parse(_media_info.getUrl());
 
     auto now_stream_index = _now_stream_index;
-    auto on_res = [this, token, now_stream_index](const string &err, const ProtocolOption &option) {
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // The request of another stream may be received while waiting for the authentication result, so the media info at the time
+    // of the authentication must be used
+    auto media_info = _media_info;
+    auto on_res = [this, token, now_stream_index, media_info](const string &err, const ProtocolOption &option) {
         _now_stream_index = now_stream_index;
+        _media_info = media_info;
         if (!err.empty()) {
             sendStatus({ "level", "error",
                          "code", "NetStream.Publish.BadAuth",
@@ -273,17 +278,7 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
                  "details", _media_info.stream,
                  "clientid", "0"});
 
-    // |RtmpSampleAccess(true, true)
     AMFEncoder invoke;
-    invoke << "|RtmpSampleAccess" << true << true;
-    sendResponse(MSG_DATA, invoke.data());
-
-    //onStatus(NetStream.Data.Start)
-    invoke.clear();
-    AMFValue obj(AMF_OBJECT);
-    obj.set("code", "NetStream.Data.Start");
-    invoke << "onStatus" << obj;
-    sendResponse(MSG_DATA, invoke.data());
 
     //onStatus(NetStream.Play.PublishNotify)
     sendStatus({ "level", "status",
@@ -350,10 +345,16 @@ void RtmpSession::doPlayResponse(const string &err,const std::function<void(bool
 
     //鉴权成功，查找媒体源并回复
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
-    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self,cb](const MediaSource::Ptr &src){
+    auto media_info = _media_info;
+    // 等待流注册期间可能收到其他消息(例如SetBufferLength)并改变_now_stream_index，回复前需要还原
+    // Other messages (such as SetBufferLength) may be received and change _now_stream_index while waiting for the stream, so restore it before reply
+    auto now_stream_index = _now_stream_index;
+    MediaSource::findAsync(media_info, weak_self.lock(), [weak_self, cb, media_info, now_stream_index](const MediaSource::Ptr &src){
         auto rtmp_src = dynamic_pointer_cast<RtmpMediaSource>(src);
         auto strong_self = weak_self.lock();
         if(strong_self){
+            strong_self->_media_info = media_info;
+            strong_self->_now_stream_index = now_stream_index;
             strong_self->sendPlayResponse("", rtmp_src);
         }
         cb(rtmp_src.operator bool());
@@ -370,17 +371,21 @@ void RtmpSession::doPlay(AMFDecoder &dec){
         }
     }));
     auto now_stream_index = _now_stream_index;
-    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index](const string &err) {
+    // 与推流一致，必须使用发起鉴权时的媒体信息
+    // Same as publishing, the media info at the time of the authentication must be used
+    auto media_info = _media_info;
+    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index, media_info](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
         }
-        strong_self->async([weak_self, err, token, now_stream_index]() {
+        strong_self->async([weak_self, err, token, now_stream_index, media_info]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
             }
             strong_self->_now_stream_index = now_stream_index;
+            strong_self->_media_info = media_info;
             strong_self->doPlayResponse(err, [token](bool) {});
         });
     };
@@ -479,7 +484,8 @@ void RtmpSession::onCmd_playCtrl(AMFDecoder &dec) {
 
 void RtmpSession::setMetaData(AMFDecoder &dec) {
     std::string type = dec.load<std::string>();
-    if (type != "onMetaData") {
+    // Some Dahua cameras send "@onMetaData" inside "@setDataFrame".
+    if (type != "onMetaData" && type != "@onMetaData") {
         throw std::runtime_error("can only set metadata");
     }
     _push_metadata = dec.load<AMFValue>();
@@ -525,7 +531,7 @@ void RtmpSession::onRtmpChunk(RtmpPacket::Ptr packet) {
     case MSG_DATA:
     case MSG_DATA3: {
         AMFDecoder dec(chunk_data.buffer, chunk_data.type_id == MSG_DATA3 ? 3 : 0);
-        std::string type = dec.load<std::string>();
+        std::string type = amfLoadLeadingString(dec);
         if (type == "@setDataFrame") {
             setMetaData(dec);
         } else if (type == "onMetaData") {
@@ -587,7 +593,17 @@ void RtmpSession::onCmd_seek(AMFDecoder &dec) {
 }
 
 void RtmpSession::onSendMedia(const RtmpPacket::Ptr &pkt) {
-    sendRtmp(pkt->type_id, pkt->stream_index, pkt, pkt->time_stamp, pkt->chunk_id);
+    switch (pkt->type_id) {
+        case MSG_AUDIO:
+            sendRtmp(pkt->type_id, STREAM_MEDIA, pkt, pkt->time_stamp, CHUNK_AUDIO);
+            break;
+        case MSG_VIDEO:
+            sendRtmp(pkt->type_id, STREAM_MEDIA, pkt, pkt->time_stamp, CHUNK_VIDEO);
+            break;
+        default:
+            sendRtmp(pkt->type_id, pkt->stream_index, pkt, pkt->time_stamp, pkt->chunk_id);
+            break;
+    }
 }
 
 bool RtmpSession::close(MediaSource &sender) {

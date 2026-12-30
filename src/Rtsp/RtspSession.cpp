@@ -178,6 +178,11 @@ void RtspSession::onRtpPacket(const char *data, size_t len) {
 }
 
 void RtspSession::onRtcpPacket(int track_idx, SdpTrack::Ptr &track, const char *data, size_t len){
+    // 防止越界索引或空指针虚调用；operator[] 越界是未定义行为且不会抛异常，
+    // 必须在这里显式检查，外层的 try/catch 捕获不到
+    if (track_idx < 0 || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return;
+    }
     auto rtcp_arr = RtcpHeader::loadFromBytes((char *) data, len);
     for (auto &rtcp : rtcp_arr) {
         _rtcp_context[track_idx]->onRtcp(rtcp);
@@ -203,6 +208,11 @@ void RtspSession::handleReq_Options(const Parser &parser) {
 }
 
 void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
+    if (_is_player) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "ANNOUNCE is not allowed after DESCRIBE");
+    }
+    _is_pusher = true;
     auto full_url = parser.fullUrl();
     _content_base = full_url;
     if (end_with(full_url, ".sdp")) {
@@ -219,7 +229,12 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         throw SockException(Err_shutdown, StrPrinter << err << ":" << full_url);
     }
 
-    auto onRes = [this, parser, full_url](const string &err, const ProtocolOption &option) {
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // The request of another stream may be received while waiting for the authentication result, so the media info at the time
+    // of the authentication must be used
+    auto media_info = _media_info;
+    auto onRes = [this, parser, full_url, media_info](const string &err, const ProtocolOption &option) {
+        _media_info = media_info;
         if (!err.empty()) {
             sendRtspResponse("401 Unauthorized", { "Content-Type", "text/plain" }, err);
             shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
@@ -257,6 +272,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         SdpParser sdpParser(parser.content());
         _sessionid = makeRandStr(12);
         _sdp_track = sdpParser.getAvailableTrack();
+        _duration = sdpParser.getTrack(TrackTitle)->_duration;
         if (_sdp_track.empty()) {
             // sdp无效
             static constexpr auto err = "sdp中无有效track";
@@ -336,14 +352,35 @@ void RtspSession::emitOnPlay(){
         if (!strong_self) {
             return;
         }
+        if (!strong_self->_on_play_pending) {
+            //无在途鉴权，忽略重复回调或多个监听者重复返回的结果
+            return;
+        }
+        //鉴权结束，清除在途标志
+        strong_self->_on_play_pending = false;
         if (!err.empty()) {
             //播放url鉴权失败
             strong_self->sendRtspResponse("401 Unauthorized", {"Content-Type", "text/plain"}, err);
             strong_self->shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
             return;
         }
+        //鉴权通过后才置位，防止异步鉴权在途时被后续请求复用
+        strong_self->_emit_on_play = true;
         strong_self->onAuthSuccess();
     };
+
+    if (_emit_on_play) {
+        //已鉴权通过，直接放行
+        onAuthSuccess();
+        return;
+    }
+    if (_on_play_pending) {
+        //on_play鉴权在途，忽略重复请求，避免绕过异步鉴权结果
+        //此处绝不能执行onRes("")，否则等同于默认放行
+        DebugP(this) << "on_play authentication in progress, ignore duplicate request";
+        return;
+    }
+    _on_play_pending = true;
 
     Broadcast::AuthInvoker invoker = [weak_self, onRes](const string &err) {
         auto strong_self = weak_self.lock();
@@ -356,16 +393,19 @@ void RtspSession::emitOnPlay(){
     };
 
     //广播通用播放url鉴权事件
-    auto flag = _emit_on_play ? false : NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
     if (!flag) {
         //该事件无人监听,默认不鉴权
         onRes("");
     }
-    //已经鉴权过了
-    _emit_on_play = true;
 }
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
+    if (_is_pusher) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "DESCRIBE is not allowed after ANNOUNCE");
+    }
+    _is_player = true;
     //该请求中的认证信息
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
@@ -405,6 +445,25 @@ void RtspSession::handleReq_Describe(const Parser &parser) {
     }
 }
 
+void RtspSession::getRtpTrackInfo(bool use_gop) {
+    auto rtsp_src = _play_src.lock();
+    if (!rtsp_src) {
+        return;
+    }
+    auto reader = rtsp_src->getRing()->attach(getPoller(), use_gop);
+    reader->setReadCB([&](const RtspMediaSource::RingDataType &pkt) {
+        pkt->for_each([&](const RtpPacket::Ptr &rtp) {
+            auto &rtp_info = _rtp_info[getTrackIndexByTrackType(rtp->type)];
+            if (!rtp_info) {
+                rtp_info.ssrc = rtp->getSSRC();
+                rtp_info.seq = rtp->getSeq();
+                rtp_info.time_stamp = rtp->getStamp();
+                rtp_info.time_stamp_ms = rtp->getStampMS(false);
+            }
+        });
+    });
+}
+
 void RtspSession::onAuthSuccess() {
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
     MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self](const MediaSource::Ptr &src){
@@ -420,8 +479,11 @@ void RtspSession::onAuthSuccess() {
             strong_self->shutdown(SockException(Err_shutdown,err));
             return;
         }
-        //找到了相应的rtsp流
-        strong_self->_sdp_track = SdpParser(rtsp_src->getSdp()).getAvailableTrack();
+        // 找到了相应的rtsp流
+        SdpParser parser(rtsp_src->getSdp());
+        strong_self->_sdp_track = parser.getAvailableTrack();
+        strong_self->_duration = parser.getTrack(TrackTitle)->_duration;
+
         if (strong_self->_sdp_track.empty()) {
             //该流无效
             WarnL << "sdp中无有效track，该流无效:" << rtsp_src->getSdp();
@@ -435,12 +497,7 @@ void RtspSession::onAuthSuccess() {
         }
         strong_self->_sessionid = makeRandStr(12);
         strong_self->_play_src = rtsp_src;
-        for(auto &track : strong_self->_sdp_track){
-            track->_ssrc = rtsp_src->getSsrc(track->_type);
-            track->_seq = rtsp_src->getSequence(track->_type);
-            track->_time_stamp = rtsp_src->getTimeStamp(track->_type);
-        }
-
+        strong_self->getRtpTrackInfo(true);
         strong_self->sendRtspResponse("200 OK",
                                      {"Content-Base", strong_self->_content_base + "/",
                                       "x-Accept-Retransmit","our-retransmit",
@@ -698,7 +755,7 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
                          {"Transport", StrPrinter << "RTP/AVP/TCP;unicast;"
                                                   << "interleaved=" << (int) trackRef->_interleaved << "-"
                                                   << (int) trackRef->_interleaved + 1 << ";"
-                                                  << "ssrc=" << printSSRC(trackRef->_ssrc),
+                                                  << "ssrc=" << printSSRC(_rtp_info[trackIdx].ssrc),
                           "x-Transport-Options", "late-tolerance=1.400000",
                           "x-Dynamic-Rate", "1"
                          });
@@ -740,11 +797,17 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
                                                   << "client_port=" << strClientPort << ";"
                                                   << "server_port=" << pr.first->get_local_port() << "-"
                                                   << pr.second->get_local_port() << ";"
-                                                  << "ssrc=" << printSSRC(trackRef->_ssrc)
+                                                  << "ssrc=" << printSSRC(_rtp_info[trackIdx].ssrc)
                          });
     }
         break;
     case Rtsp::RTP_MULTICAST: {
+        if (_is_pusher) {
+            // 组播会发送_media_info对应的流，只能用于播放
+            // Multicast sends the stream of _media_info, it can only be used to play
+            send_UnsupportedTransport();
+            throw SockException(Err_shutdown, "multicast is not supported when publishing");
+        }
         if(!_multicaster){
             _multicaster = RtpMultiCaster::get(*this, get_local_ip(), _media_info, _multicast_ip, _multicast_video_port, _multicast_audio_port);
             if (!_multicaster) {
@@ -778,7 +841,7 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
                                                   << "source=" << get_local_ip() << ";"
                                                   << "port=" << iSrvPort << "-" << pSockRtcp->get_local_port() << ";"
                                                   << "ttl=" << udpTTL << ";"
-                                                  << "ssrc=" << printSSRC(trackRef->_ssrc)
+                                                  << "ssrc=" << printSSRC(_rtp_info[trackIdx].ssrc)
                          });
     }
         break;
@@ -800,60 +863,120 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     }
 
     bool use_gop = true;
-    auto &strScale = parser["Scale"];
-    auto &strRange = parser["Range"];
     StrCaseMap res_header;
-    if (!strScale.empty()) {
-        //这是设置播放速度
-        res_header.emplace("Scale", strScale);
-        auto speed = atof(strScale.data());
-        play_src->speed(speed);
-        InfoP(this) << "rtsp set play speed:" << speed;
-    }
 
-    if (!strRange.empty()) {
-        //这是seek操作
-        res_header.emplace("Range", strRange);
-        auto strStart = findSubString(strRange.data(), "npt=", "-");
-        if (strStart == "now") {
-            strStart = "0";
+    if (_duration > 0.1) {
+        // 点播才支持seek和speed
+        auto &strScale = parser["Scale"];
+        auto &strRange = parser["Range"];
+        if (!strScale.empty()) {
+            // 这是设置播放速度
+            res_header.emplace("Scale", strScale);
+            auto speed = atof(strScale.data());
+            if (play_src->speed(speed)) {
+                InfoP(this) << "rtsp set play speed:" << speed;
+            }
         }
-        auto iStartTime = 1000 * (float) atof(strStart.data());
-        use_gop = !play_src->seekTo((uint32_t) iStartTime);
-        InfoP(this) << "rtsp seekTo(ms):" << iStartTime;
+
+        if (!strRange.empty()) {
+            // 这是seek操作
+            auto strStart = findSubString(strRange.data(), "npt=", "-");
+            if (strStart == "now") {
+                strStart = "0";
+            }
+            auto iStartTime = 1000 * (float)atof(strStart.data());
+            if (play_src->seekTo((uint32_t)iStartTime)) {
+                InfoP(this) << "rtsp seekTo(ms):" << iStartTime;
+                use_gop = false;
+            }
+        }
     }
 
-    vector<TrackType> inited_tracks;
-    _StrPrinter rtp_info;
+    std::set<TrackType> inited_tracks;
     for (auto &track : _sdp_track) {
-        if (track->_inited == false) {
-            //为支持播放器播放单一track, 不校验没有发setup的track
-            continue;
+        if (track->_inited) {
+            inited_tracks.emplace(track->_type);
         }
-        inited_tracks.emplace_back(track->_type);
-        track->_ssrc = play_src->getSsrc(track->_type);
-        track->_seq = play_src->getSequence(track->_type);
-        track->_time_stamp = play_src->getTimeStamp(track->_type);
-
-        rtp_info << "url=" << track->getControlUrl(_content_base) << ";"
-                 << "seq=" << track->_seq << ";"
-                 << "rtptime=" << (int64_t)(track->_time_stamp) * (int64_t)(track->_samplerate/ 1000) << ",";
     }
 
-    rtp_info.pop_back();
-
-    res_header.emplace("RTP-Info", rtp_info);
-    //已存在Range时不覆盖
-    res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << play_src->getTimeStamp(TrackInvalid) / 1000.0);
-    sendRtspResponse("200 OK", res_header);
-
-    //设置播放track
-    if (inited_tracks.size() == 1) {
-        _target_play_track = inited_tracks[0];
-        InfoP(this) << "指定播放track:" << _target_play_track;
+    if (inited_tracks.empty()) {
+        // 所有track都没有setup
+        shutdown(SockException(Err_shutdown, "none track is setuped"));
+        return;
     }
 
-    //在回复rtsp信令后再恢复播放
+    // 设置播放track
+    if (_sdp_track.size() > inited_tracks.size()) {
+        _target_play_track = *inited_tracks.begin();
+        InfoP(this) << "only play selected track: " << getTrackString(_target_play_track);
+    }
+    size_t rtp_cout = 0;
+    std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
+    _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
+        if (!use_gop) {
+            // seek后关闭gop缓存，需要等待下一个关键帧才能开始发送seek后的数据
+            if (!is_key) {
+                return true;
+            }
+            use_gop = true;
+        }
+
+        rtp_cout += pack->size();
+        send_rtp_cache.emplace_back(pack);
+        pack->for_each([&](const RtpPacket::Ptr &rtp) mutable {
+            if (inited_tracks.count(rtp->type)) {
+                auto &rtp_info = _rtp_info[getTrackIndexByTrackType(rtp->type)];
+                rtp_info.ssrc = rtp->getSSRC();
+                rtp_info.seq = rtp->getSeq();
+                rtp_info.time_stamp = rtp->getStamp();
+                rtp_info.time_stamp_ms = rtp->getStampMS(false);
+                inited_tracks.erase(rtp->type);
+            }
+        });
+        if (!inited_tracks.empty() && rtp_cout < 512) {
+            // 限制rtp缓存个数，防止内存溢出
+            return true;
+        }
+        if (!inited_tracks.empty()) {
+            WarnL << "get rtp track info failed: " << getTrackString(*inited_tracks.begin());
+        }
+
+        _StrPrinter rtp_info;
+        int index = 0;
+        for (auto &track : _sdp_track) {
+            auto &rtp_track = _rtp_info[index++];
+            if (track->_inited) {
+                rtp_info << "url=" << track->getControlUrl(_content_base) << ";"
+                         << "seq=" << rtp_track.seq << ";"
+                         << "rtptime=" << rtp_track.time_stamp << ",";
+            }
+        }
+
+        rtp_info.pop_back();
+        res_header.emplace("RTP-Info", rtp_info);
+
+        if (_duration > 0.1) {
+            // vlc在播放rtsp点播时，range设置异常(还是直播样式)，我们返回正确的时长
+            auto time_stamp_ms = UINT64_MAX;
+            for (auto &info : _rtp_info) {
+                if (info && info.time_stamp_ms < time_stamp_ms) {
+                    time_stamp_ms = info.time_stamp_ms;
+                }
+            }
+            // 点播
+            res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << _duration);
+        } else {
+            // 直播
+            res_header.emplace("Range", "npt=0.00-");
+        }
+        sendRtspResponse("200 OK", res_header);
+        for (auto &cache : send_rtp_cache) {
+            sendRtpPacket(cache);
+        }
+        return false;
+    };
+
+    // 在回复rtsp信令后再恢复播放
     play_src->pause(false);
 
     setSocketFlags();
@@ -873,9 +996,16 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             }
             strong_self->shutdown(SockException(Err_shutdown, "rtsp ring buffer detached"));
         });
-        _play_reader->setReadCB([weak_self](const RtspMediaSource::RingDataType &pack) {
+        _play_reader->setReadCB2([weak_self](const RtspMediaSource::RingDataType &pack, bool is_key) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
+                return;
+            }
+            if (strong_self->_on_send_rtp) {
+                auto again = strong_self->_on_send_rtp(pack, is_key);
+                if (!again) {
+                    strong_self->_on_send_rtp = nullptr;
+                }
                 return;
             }
             strong_self->sendRtpPacket(pack);
@@ -977,31 +1107,56 @@ void RtspSession::onRtpSorted(RtpPacket::Ptr rtp, int track_idx) {
     }
 }
 
+bool RtspSession::checkUdpInterleaved(int interleaved, int &track_idx) const {
+    if (interleaved < 0) {
+        return false;
+    }
+    track_idx = interleaved / 2;
+    // _rtp_socks/_rtcp_socks 的数组长度限制了最大 track 数，且会话的 track 数可能更少
+    const auto kMaxTrackCount = sizeof(_rtp_socks) / sizeof(_rtp_socks[0]);
+    if (track_idx >= (int)kMaxTrackCount || track_idx >= (int)_sdp_track.size()) {
+        return false;
+    }
+    auto &track = _sdp_track[track_idx];
+    // 只有本会话已 SETUP 的 track 才处理，避免把共享 socket 创建者的 interleaved
+    // 误当作自己的 track；同时确保 rtcp context 有效，防止野指针虚调用
+    if (!track || !track->_inited || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return false;
+    }
+    return true;
+}
+
 void RtspSession::onRcvPeerUdpData(int interleaved, const Buffer::Ptr &buf, const struct sockaddr_storage &addr) {
+    int track_idx = 0;
+    if (!checkUdpInterleaved(interleaved, track_idx)) {
+        DebugP(this) << "收到不属于本会话的udp数据:" << interleaved;
+        return;
+    }
+
     //这是rtcp心跳包，说明播放器还存活
     _alive_ticker.resetTime();
 
     if (interleaved % 2 == 0) {
         if (_push_src) {
             //这是rtsp推流上来的rtp包
-            auto &ref = _sdp_track[interleaved / 2];
-            handleOneRtp(interleaved / 2, ref->_type, ref->_samplerate, (uint8_t *) buf->data(), buf->size());
+            auto &ref = _sdp_track[track_idx];
+            handleOneRtp(track_idx, ref->_type, ref->_samplerate, (uint8_t *) buf->data(), buf->size());
         } else if (!_udp_connected_flags.count(interleaved)) {
             //这是rtsp播放器的rtp打洞包
             _udp_connected_flags.emplace(interleaved);
-            if (_rtp_socks[interleaved / 2]) {
-                _rtp_socks[interleaved / 2]->bindPeerAddr((struct sockaddr *)&addr);
+            if (_rtp_socks[track_idx]) {
+                _rtp_socks[track_idx]->bindPeerAddr((struct sockaddr *)&addr);
             }
         }
     } else {
         //rtcp包
         if (!_udp_connected_flags.count(interleaved)) {
             _udp_connected_flags.emplace(interleaved);
-            if (_rtcp_socks[(interleaved - 1) / 2]) {
-                _rtcp_socks[(interleaved - 1) / 2]->bindPeerAddr((struct sockaddr *)&addr);
+            if (_rtcp_socks[track_idx]) {
+                _rtcp_socks[track_idx]->bindPeerAddr((struct sockaddr *)&addr);
             }
         }
-        onRtcpPacket((interleaved - 1) / 2, _sdp_track[(interleaved - 1) / 2], buf->data(), buf->size());
+        onRtcpPacket(track_idx, _sdp_track[track_idx], buf->data(), buf->size());
     }
 }
 
@@ -1039,11 +1194,14 @@ void RtspSession::startListenPeerUdpData(int track_idx) {
 
     switch (_rtp_type){
         case Rtsp::RTP_MULTICAST:{
-            //组播使用的共享rtcp端口
-            UDPServer::Instance().listenPeer(get_peer_ip().data(), this,
-                    [onUdpData]( int interleaved, const Buffer::Ptr &buf, struct sockaddr *peer_addr) {
+            //只注册本会话已 SETUP 的 track 对应的 interleaved，
+            //避免共享 socket 上其他 track 的数据被误投递到本会话
+            auto onPeerData = [onUdpData](int interleaved, const Buffer::Ptr &buf, struct sockaddr *peer_addr) {
                 return onUdpData(buf, peer_addr, interleaved);
-            });
+            };
+            auto &server = UDPServer::Instance();
+            server.listenPeer(get_peer_ip().data(), this, 2 * track_idx, onPeerData);
+            server.listenPeer(get_peer_ip().data(), this, 2 * track_idx + 1, onPeerData);
         }
             break;
         case Rtsp::RTP_UDP:{
@@ -1100,7 +1258,6 @@ bool RtspSession::sendRtspResponse(const string &res_code, const StrCaseMap &hea
     if(!sdp.empty()){
         printer << sdp;
     }
-//	DebugP(this) << printer;
     return send(std::make_shared<BufferString>(std::move(printer))) > 0 ;
 }
 

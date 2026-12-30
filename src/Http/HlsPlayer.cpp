@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "HlsPlayer.h"
 #include "Common/config.h"
 using namespace std;
@@ -20,8 +21,18 @@ HlsPlayer::HlsPlayer(const EventPoller::Ptr &poller) {
 }
 
 void HlsPlayer::play(const string &url) {
+    // 外部播放入口：开启一条全新的播放链，重置主播放列表深度
+    // External play entry: start a fresh play chain and reset the master playlist depth.
+    _master_depth = 0;
+    play_l(url);
+}
+
+void HlsPlayer::play_l(const string &url) {
+    _parse_err_msg.clear();
     _play_result = false;
     _play_url = url;
+    _last_sequence = -1;
+    _playlist_reload_changed = true;
     setProxyUrl((*this)[Client::kProxyUrl]);
     setAllowResendRequest(true);
     fetchIndexFile();
@@ -151,9 +162,11 @@ void HlsPlayer::fetchSegment() {
             return;
         }
         if (err) {
+            strong_self->onSegmentDownloadFailed(err);
             WarnL << "Download ts segment " << url << " failed:" << err;
             if (err.getErrCode() == Err_timeout) {
-                strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
+                // MAX_TIMEOUT_MULTIPLE 是上限，应使用 MIN 封顶
+                strong_self->_timeout_multiple = MIN(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
             } else {
                 strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple - 1, MIN_TIMEOUT_MULTIPLE);
             }
@@ -202,10 +215,12 @@ void HlsPlayer::fetchSegment() {
 
 bool HlsPlayer::onParsed(bool is_m3u8_inner, int64_t sequence, const map<int, ts_segment> &ts_map) {
     if (!is_m3u8_inner) {
+        auto playlist_changed = _last_sequence != sequence;
+        _playlist_reload_changed = playlist_changed;
         // 这是ts播放列表  [AUTO-TRANSLATED:7ce3d81b]
         // This is the ts playlist
         // This is the ts playlist
-        if (_last_sequence == sequence) {
+        if (!playlist_changed) {
             // 如果是重复的ts列表，那么忽略  [AUTO-TRANSLATED:d15a47f3]
             // If it is a duplicate ts list, then ignore it
             // 但是需要注意, 如果当前ts列表为空了, 那么表明直播结束了或者m3u8文件有问题,需要重新拉流  [AUTO-TRANSLATED:438a8df0]
@@ -252,15 +267,29 @@ bool HlsPlayer::onParsed(bool is_m3u8_inner, int64_t sequence, const map<int, ts
         // This is the m3u8 list, we play the highest definition sub-hls
         // This is the m3u8 list, we play the highest quality sub-hls
         if (ts_map.empty()) {
-            throw invalid_argument("empty sub hls list:" + getUrl());
+            _parse_err_msg = "empty sub hls list:" + getUrl();
+            WarnL << _parse_err_msg;
+            return false;
         }
+        // RFC 8216 Section 4.3.4.2: 主播放列表中的 URI 必须指向媒体播放列表，
+        // 不允许再次指向主播放列表。已经在跟随主播放列表时拒绝第二层嵌套，
+        // 防止自引用/互引用主播放列表形成零延时的 HTTP 请求风暴。
+        // RFC 8216 Section 4.3.4.2: URIs in a Master Playlist MUST identify Media
+        // Playlists, never another Master Playlist. Reject a second nesting level
+        // so cyclic/nested master playlists cannot spin in a zero-delay fetch loop.
+        if (_master_depth >= 1) {
+            _parse_err_msg = "nested master playlist not allowed:" + getUrl();
+            WarnL << _parse_err_msg;
+            return false;
+        }
+        _master_depth = 1;
         _timer.reset();
         weak_ptr<HlsPlayer> weak_self = static_pointer_cast<HlsPlayer>(shared_from_this());
         auto url = ts_map.rbegin()->second.url;
         getPoller()->async([weak_self, url]() {
             auto strong_self = weak_self.lock();
             if (strong_self) {
-                strong_self->play(url);
+                strong_self->play_l(url);
             }
         }, false);
     }
@@ -283,7 +312,8 @@ void HlsPlayer::onResponseHeader(const string &status, const HttpClient::HttpHea
 
 void HlsPlayer::onResponseBody(const char *buf, size_t size) {
     _m3u8.append(buf, size);
-    _recvtotalbytes += getRecvTotalBytes();
+    // 累加本次收到的字节数，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += size;
 }
 
 void HlsPlayer::onResponseCompleted(const SockException &ex) {
@@ -292,7 +322,16 @@ void HlsPlayer::onResponseCompleted(const SockException &ex) {
         return;
     }
     if (!HlsParser::parse(getUrl(), _m3u8)) {
-        teardown_l(SockException(Err_other, "parse m3u8 failed:" + _play_url));
+        auto err = _parse_err_msg.empty() ? ("parse m3u8 failed:" + _play_url) : _parse_err_msg;
+        teardown_l(SockException(Err_other, err));
+        return;
+    }
+    if (HlsParser::isM3u8Inner()) {
+        // 主播放列表: 子媒体播放列表已由 onParsed() 排队拉取。此处不能上报播放成功，
+        // 否则 PlayerProxy 会提前把失败次数清 0，使有限 retry_count 被绕过。
+        // Master playlist: the child media playlist fetch is already queued by onParsed().
+        // Do not report play success here, otherwise PlayerProxy would reset its
+        // failure count prematurely and bypass a finite retry_count.
         return;
     }
     // 如果有或取到新的切片, 那么就算成功, 应该重置失败次数  [AUTO-TRANSLATED:ae8dad10]
@@ -312,26 +351,22 @@ float HlsPlayer::delaySecond() {
     if (HlsParser::isM3u8() && HlsParser::getTargetDur() > 0) {
         float targetOffset;
         if (HlsParser::isLive()) {
-            // see RFC 8216, Section 4.4.3.8.
-            // 根据rfc刷新index列表的周期应该是分段时间x3, 因为根据规范播放器只处理最后3个Segment  [AUTO-TRANSLATED:07168708]
-            // According to the rfc, the refresh cycle of the index list should be 3 times the segment time, because according to the specification, the player only processes the last 3 Segments
-            // refresh the index list according to rfc cycle should be the segment time x3,
-            // because according to the specification, the player only handles the last 3 segments
-            targetOffset = (float)(3 * HlsParser::getTargetDur());
+            // RFC 8216 Section 6.3.4:
+            // after a changed playlist reload, wait at least one target
+            // duration; after an unchanged reload, wait half a target duration.
+            return _playlist_reload_changed ? (float) HlsParser::getTargetDur()
+                                            : (float) HlsParser::getTargetDur() / 2.0f;
         } else {
             // 点播则一般m3u8文件不会在改变了, 没必要频繁的刷新, 所以按照总时间来进行刷新  [AUTO-TRANSLATED:2ac0a29e]
             // On-demand generally does not change the m3u8 file, there is no need to refresh frequently, so refresh according to the total time
-            // On-demand, the m3u8 file will generally not change, so there is no need to refresh frequently,
             targetOffset = HlsParser::getTotalDuration();
         }
         // 取最小值, 避免因为分段时长不规则而导致的问题  [AUTO-TRANSLATED:073dff48]
         // Take the minimum value to avoid problems caused by irregular segment durations
-        // Take the minimum value to avoid problems caused by irregular segment duration
         if (targetOffset > HlsParser::getTotalDuration()) {
             targetOffset = HlsParser::getTotalDuration();
         }
         // 根据规范为一半的时间  [AUTO-TRANSLATED:07652637]
-        // According to the specification, it is half the time
         // According to the specification, it is half the time
         if (targetOffset / 2 > 1.0f) {
             return targetOffset / 2;
@@ -371,6 +406,9 @@ size_t HlsPlayer::getRecvTotalBytes() {
 void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) {
     _frame_cache.clear();
     _delegate.setTrackListener(listener);
+    // ts支持多track，默认上限会丢弃后面的track(可能包含视频)
+    // ts supports multiple tracks, the default limit would drop the later ones (possibly the video)
+    _delegate.setMaxTrackCount(16);
 
     // 每50毫秒执行一次  [AUTO-TRANSLATED:e32f2140]
     // Execute once every 50 milliseconds
@@ -386,6 +424,16 @@ void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) 
     }, poller);
 }
 
+bool HlsDemuxer::addTrack(const Track::Ptr &track) {
+    if (track->getTrackType() == TrackVideo && _delegate.getTracks(false).size() > 1 && _delegate.getTrack(TrackVideo, false)) {
+        // 放开上限只是为了保留全部音频；已有两个track时不再接收其他视频，否则它没有数据时会拖慢就绪
+        // The limit is raised only to keep all the audios; no more videos are accepted once there are two tracks, otherwise the
+        // readiness is delayed if the extra video has no data
+        return false;
+    }
+    return _delegate.addTrack(track);
+}
+
 void HlsDemuxer::pushTask(std::function<void()> task) {
     int64_t stamp = 0;
     if (!_frame_cache.empty()) {
@@ -394,12 +442,60 @@ void HlsDemuxer::pushTask(std::function<void()> task) {
     _frame_cache.emplace_back(std::make_pair(stamp, std::move(task)));
 }
 
+// 就绪前判断音频能否解析；aac没有有效的adts头时，输入后会抛异常而中断整路流，因此有其他track时当作该音频没有数据
+// Checks whether the audio can be parsed before it is ready; inputting an aac frame without a valid adts header would throw and break the
+// whole stream, so the audio is regarded as having no data if there are other tracks
+static bool isParsable(const vector<Track::Ptr> &tracks, const Frame::Ptr &frame) {
+    for (auto &track : tracks) {
+        if (track->getIndex() != frame->getIndex() || track->getTrackType() != TrackAudio || track->ready()) {
+            continue;
+        }
+        try {
+            // 克隆的track没有代理，不会输出帧
+            // The cloned track has no delegate, so no frame is output
+            auto clone = track->clone();
+            clone->inputFrame(frame);
+            return clone->ready();
+        } catch (const std::exception &ex) {
+            WarnL << "Parse audio track " << track->getCodecName() << " failed: " << ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
+    ++_input_frame_count;
     // 为了避免track准备时间过长, 因此在没准备好之前, 直接消费掉所有的帧  [AUTO-TRANSLATED:72b35430]
     // To avoid the track preparation time being too long, all frames are directly consumed before it is ready
     // In order to avoid the track preparation time is too long, so before it is ready, all frames are consumed directly
     if (!_delegate.isAllTrackReady()) {
-        _delegate.inputFrame(frame);
+        // 没有视频时解复用器不会通知track添加完毕；ts先有节目表再有数据，因此收到数据时已有多个track即认为添加完毕，
+        // 单track时仍等待wait_add_track_ms，防止后续还有视频
+        // The demuxer does not notify the completion without video; the program map of ts comes before the data, so the tracks are
+        // considered complete if there are already several ones when data arrives, a single track still waits for wait_add_track_ms
+        auto tracks = _delegate.getTracks(false);
+        // 先输入帧，防止该track因较晚才有数据被忽略
+        // Input the frame first, so that its track is not ignored for having data late
+        if (tracks.size() == 1 || isParsable(tracks, frame)) {
+            _delegate.inputFrame(frame);
+        }
+        if (tracks.size() > 1 && !_delegate.isAllTrackReady()) {
+            _delegate.addTrackCompleted();
+        }
+        if (!_delegate.isAllTrackReady() && (frame->getTrackType() == TrackAudio || !_first_stamp.empty())) {
+            // 切片或文件的数据远快于播放速度到达，因此收到音频后，按数据时长(而不是等待时长)判断其他音频是否没有数据；上级可能整段输出
+            // 每个音频的缓存，因此有视频时只看视频的数据时长；时间戳回退时重新计时
+            // The data of segments or files arrives much faster than playback, so after an audio is received, whether the other audios
+            // have no data is determined by the data duration instead of the waiting time; the upstream may output the whole cache of
+            // each audio in turn, so only that of the video is used if there is one; restart if the timestamp goes back
+            GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
+            auto &first_stamp = _first_stamp.emplace(frame->getIndex(), frame->dts()).first->second;
+            first_stamp = std::min<uint64_t>(first_stamp, frame->dts());
+            if (frame->dts() > first_stamp + kWaitAudioTrackDataMS && (frame->getTrackType() == TrackVideo || !_delegate.getTrack(TrackVideo, false))) {
+                _delegate.ignoreEmptyAudio();
+            }
+        }
         return true;
     }
 
@@ -489,7 +585,16 @@ void HlsPlayerImp::onPacket(const char *data, size_t len) {
     if (_decoder && _demuxer) {
         _decoder->input((uint8_t *) data, len);
     }
-    _recvtotalbytes += HlsPlayer::getRecvTotalBytes();
+    // 累加本次 TS 数据长度，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += len;
+}
+
+void HlsPlayerImp::onSegmentDownloadFailed(const toolkit::SockException &ex) {
+    if (_decoder && ex) {
+        // 失败切片的输入残片不能与下一切片拼接；这里只清输入缓存，不 flush 解码帧。
+        // Input left by a failed segment must not join the next one; clear it without flushing decoded frames.
+        _decoder->clearInputCache();
+    }
 }
 
 void HlsPlayerImp::addTrackCompleted() {
